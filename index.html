@@ -4206,6 +4206,36 @@ async function ensureJsZipLoaded(){
   return lib;
 }
 // These helpers are also embedded in exported HTML. Keep them self-contained.
+// Cache small, opaque rings at 1:1. Other scales still round every
+// individual point, and translucent colors keep their original overdraw.
+function createCircleRenderer(){
+  const rings=createCanvasCache(131072,128);
+  const identity=x=>x;
+  function raster(ctx,sx,sy,size,style,cx,cy,r){
+    ctx.fillStyle=style;
+    const plot=(x,y)=>ctx.fillRect(sx(x),sy(y),size,size);
+    let px=r,py=0,err=1-r;
+    while(px>=py){
+      plot(cx+px,cy+py); plot(cx+py,cy+px); plot(cx-py,cy+px); plot(cx-px,cy+py);
+      plot(cx-px,cy-py); plot(cx-py,cy-px); plot(cx+py,cy-px); plot(cx+px,cy-py);
+      py++;
+      if(err<0){ err+=2*py+1; }else{ px--; err+=2*(py-px+1); }
+    }
+  }
+  return function drawCircle(ctx,sx,sy,zoom,style,x,y,r){
+    const cx=Math.round(Number(x)||0),cy=Math.round(Number(y)||0),rr=Math.max(0,Math.round(Number(r)||0));
+    if(zoom===1 && rr<=32 && /^#[0-9a-f]{6}$/i.test(style)){
+      const key=rr+style;
+      let ring=rings.get(key);
+      if(!ring){
+        ring=makeCanvas(2*rr+1,2*rr+1);
+        raster(ring.getContext('2d'),identity,identity,1,style,rr,rr,rr);
+        rings.set(key,ring);
+      }
+      ctx.drawImage(ring,sx(cx)-rr,sy(cy)-rr);
+    }else raster(ctx,sx,sy,Math.max(1,Math.round(zoom)),style,cx,cy,rr);
+  };
+}
 function visibleTileRange(origin,step,extent,count){
   // Pad by a screen pixel for rounding and minimum-size rasterized tiles.
   return [Math.max(0,Math.floor((-1-origin)/step)), Math.min(count,Math.ceil((extent+1-origin)/step))];
@@ -4216,6 +4246,10 @@ function createCanvasCache(pixelBudget=4194304,entryBudget=512){
   return {
     get size(){ return entries.size; },
     has(key){ return entries.has(key); },
+    delete(key){
+      const item=entries.get(key);
+      if(item){ pixels-=item.width*item.height; entries.delete(key); }
+    },
     get(key){
       const hit=entries.get(key);
       if(hit){ entries.delete(key); entries.set(key,hit); }
@@ -4237,6 +4271,91 @@ function createCanvasCache(pixelBudget=4194304,entryBudget=512){
     clear(){ entries.clear(); pixels=0; }
   };
 }
+// Used by both the editor player and standalone exports. Each 8x8 block
+// belongs to one map layer. Only unmodified, native-scale art is retained.
+function createMapRenderer(){
+  const side=8, pixelBudget=1048576, blockBudget=512;
+  const blocks=createCanvasCache(pixelBudget,blockBudget);
+  const key=(mi,li,x,y)=>[mi,li,Math.floor(x/side),Math.floor(y/side)].join(':');
+  function invalidate(mi,li,x,y){
+    if(blocks.size) blocks.delete(key(mi,li,x,y));
+  }
+  function buildBlock(project,layer,bx,by,tw,th,paint){
+    const width=side*tw,height=side*th;
+    let surface=null, target=null;
+    const dynamic=[];
+    for(let y=by;y<by+side;y++){
+      const row=layer.data[y];
+      if(!row) continue;
+      for(let x=bx;x<bx+side;x++){
+        const id=row[x],def=id && project.tileDefs[id];
+        if(!def) continue;
+        // Animated tiles and images that may finish loading later stay live.
+        if(def.animated || isImageLike(String(def.source||'').trim())){
+          dynamic.push({x,y,id,def});
+          continue;
+        }
+        if(!surface){
+          surface=makeCanvas(width,height);
+          target=surface.getContext('2d');
+        }
+        paint(target,id,def,(x-bx)*tw,(y-by)*th,tw,th);
+      }
+    }
+    return {width,height,surface,dynamic};
+  }
+  function draw(project,ctx,mi,mx,my,ox,oy,mw,mh,sl,el,sx,sy,zoom,remapped,paint){
+    const layers=project.maps[mi]?.layers;
+    if(!layers) return;
+    const {tile_w:tw,tile_h:th,map_w:cols,map_h:rows}=project.project;
+    const dx=sx(ox),dy=sy(oy);
+    const [left,right]=visibleTileRange(dx,zoom*tw,ctx.canvas.width,mw);
+    const [top,bottom]=visibleTileRange(dy,zoom*th,ctx.canvas.height,mh);
+    const x0=Math.max(0,mx+left),x1=Math.min(cols,mx+right);
+    const y0=Math.max(0,my+top),y1=Math.min(rows,my+bottom);
+    if(x1<=x0 || y1<=y0) return;
+    const start=Math.max(0,sl|0),end=el==null?layers.length-1:Math.min(layers.length-1,el|0);
+    // Budget for complete blocks across all requested layers. Bypass the
+    // cache if a single frame would evict its own first blocks.
+    const count=(Math.ceil(x1/side)-Math.floor(x0/side))*
+      (Math.ceil(y1/side)-Math.floor(y0/side))*(end-start+1);
+    const batch=zoom===1 && !remapped && Number.isInteger(tw) && Number.isInteger(th) &&
+      (x1-x0)*(y1-y0)>=side*side && count<=blockBudget && count*side*side*tw*th<=pixelBudget;
+    for(let li=start;li<=end;li++){
+      const layer=layers[li];
+      if(!layer || layer.visible===false) continue;
+      if(!batch){
+        for(let y=y0;y<y1;y++) for(let x=x0;x<x1;x++){
+          const id=layer.data[y]?.[x],def=id && project.tileDefs[id];
+          if(!def) continue;
+          const wx=ox+(x-mx)*tw,wy=oy+(y-my)*th,px=sx(wx),py=sy(wy);
+          paint(ctx,id,def,px,py,Math.max(1,sx(wx+tw)-px),Math.max(1,sy(wy+th)-py));
+        }
+        continue;
+      }
+      for(let by=y0-y0%side;by<y1;by+=side) for(let bx=x0-x0%side;bx<x1;bx+=side){
+        const k=key(mi,li,bx,by);
+        let block=blocks.get(k);
+        if(!block){
+          block=buildBlock(project,layer,bx,by,tw,th,paint);
+          blocks.set(k,block);
+        }
+        // Crop to the requested pmap rectangle, including partial edge blocks.
+        if(block.surface){
+          const x=Math.max(bx,x0),y=Math.max(by,y0);
+          const w=(Math.min(bx+side,x1)-x)*tw,h=(Math.min(by+side,y1)-y)*th;
+          ctx.drawImage(block.surface,(x-bx)*tw,(y-by)*th,w,h,dx+(x-mx)*tw,dy+(y-my)*th,w,h);
+        }
+        for(const cell of block.dynamic){
+          const {x,y,id,def}=cell;
+          if(x>=x0 && x<x1 && y>=y0 && y<y1) paint(ctx,id,def,dx+(x-mx)*tw,dy+(y-my)*th,tw,th);
+        }
+      }
+    }
+  }
+  return {draw,invalidate,clear:blocks.clear};
+}
+
 function paletteSignature(indices,colors){
   if(!indices.size && !colors.size) return '';
   return JSON.stringify([[...indices].sort(),[...colors].sort()]);
@@ -4244,7 +4363,7 @@ function paletteSignature(indices,colors){
 function buildExportRuntimeSource(projectJson, codeJson){
   return [
     "(function(){",
-    visibleTileRange.toString(), createCanvasCache.toString(), paletteSignature.toString(),
+    createCircleRenderer.toString(), "const drawCircle=createCircleRenderer();", makeCanvas.toString(), createMapRenderer.toString(), visibleTileRange.toString(), createCanvasCache.toString(), paletteSignature.toString(),
     "const projectRef="+projectJson+";",
     "const code="+codeJson+";",
     "const c=document.getElementById('c'),ctx=c.getContext('2d'),errEl=document.getElementById('err');ctx.imageSmoothingEnabled=false;function showErr(m){if(errEl){errEl.textContent=String(m);errEl.style.display='block';}}",
@@ -4273,14 +4392,39 @@ function buildExportRuntimeSource(projectJson, codeJson){
 	    "function sx(x){return Math.round((((Number(x)||0)-camx-(c.width/2))*viewZoom)+(c.width/2)+zoomOffX)} function sy(y){return Math.round((((Number(y)||0)-camy-(c.height/2))*viewZoom)+(c.height/2)+zoomOffY)}",
 	    "function cls(clearColor){const fill=resolvePrintColor(clearColor)||'rgb(0,0,0)';ctx.fillStyle=fill;ctx.fillRect(0,0,c.width,c.height);if(lastColorCall&&clearColor!=null&&String(clearColor).trim()===lastColorCall.value){col={r:lastColorCall.prev.r,g:lastColorCall.prev.g,b:lastColorCall.prev.b}}lastColorCall=null}",
 	    "function resetViewTransform(){viewZoom=1;zoomOffX=0;zoomOffY=0;camx=0;camy=0} function camera(x,y){if(x==null&&y==null){camx=0;camy=0;return 0} camx=Number(x)||0; camy=Number(y)||0; return 0} function zoom(z,ox,oy){if(z!=null)viewZoom=Math.max(0.125,Number(z)||1); if(ox!=null) zoomOffX=Number(ox)||0; if(oy!=null) zoomOffY=Number(oy)||0; return viewZoom}",
-	    "function toColorByte(value,fallback){const n=Number(value);if(!Number.isFinite(n))return fallback|0;return Math.max(0,Math.min(255,Math.round(n)))|0} function color(r,g,b){const prev={r:col.r,g:col.g,b:col.b};col={r:toColorByte(r,col.r),g:toColorByte(g,col.g),b:toColorByte(b,col.b)};const next='rgb('+col.r+','+col.g+','+col.b+')';lastColorCall={value:next,prev};return next} function sty(){return 'rgb('+col.r+','+col.g+','+col.b+')'} function normalizePalColorToken(value){return String(value||'').trim().toLowerCase()} function basePaletteColor(index){const value=projectRef.palette[index|0];return value||sty()} function applyPalRemap(index,colorValue){if(Number.isFinite(index)&&palIndexRemap.has(index|0))return palIndexRemap.get(index|0);const token=normalizePalColorToken(colorValue);if(token&&palColorRemap.has(token))return palColorRemap.get(token);return colorValue} function paletteColor(index){return applyPalRemap(index|0,basePaletteColor(index))} function resolveDrawColor(value){if(value==null||value==='')return null;if(typeof value==='number'&&Number.isFinite(value))return paletteColor(value|0);const s=String(value).trim();if(/^\\d+$/.test(s))return paletteColor(parseInt(s,10));const token=normalizePalColorToken(s);return (token&&palColorRemap.has(token))?palColorRemap.get(token):(s||null)} function pal(from,to){if(arguments.length===0||(from==null&&to==null)){palIndexRemap.clear();palColorRemap.clear();return 0}const sourceRaw=String(from??'').trim();if(!sourceRaw)return 0;const sourceIsIndex=/^-?\\d+$/.test(sourceRaw);if(to==null||String(to).trim()===''){if(sourceIsIndex)palIndexRemap.delete(parseInt(sourceRaw,10)|0);else palColorRemap.delete(normalizePalColorToken(sourceRaw));return 0}const targetColor=resolveDrawColor(to);if(!targetColor)return 0;if(sourceIsIndex)palIndexRemap.set(parseInt(sourceRaw,10)|0,targetColor);else palColorRemap.set(normalizePalColorToken(sourceRaw),targetColor);return 0} function resolvePrintColor(value){if(value==null)return null;if(typeof value==='string'&&value.trim().toLowerCase()==='nil')return null;return resolveDrawColor(value)} function resolvePrintFont(value,fallbackFont){const raw=String(value??'').trim();if(!raw||raw.toLowerCase()==='nil')return fallbackFont||DEFAULT_PRINT_FONT;return normalizePrintFontName(raw)} function hexToRgb(value){const s=String(value||'').trim();if(/^#([0-9a-f]{3})$/i.test(s)){const m=s.slice(1);return{r:parseInt(m[0]+m[0],16),g:parseInt(m[1]+m[1],16),b:parseInt(m[2]+m[2],16)}}if(/^#([0-9a-f]{6})$/i.test(s)){return{r:parseInt(s.slice(1,3),16),g:parseInt(s.slice(3,5),16),b:parseInt(s.slice(5,7),16)}}const rgb=s.match(/^rgb\\((\\d+),\\s*(\\d+),\\s*(\\d+)\\)$/i);return rgb?{r:parseInt(rgb[1],10),g:parseInt(rgb[2],10),b:parseInt(rgb[3],10)}:null} function pixelFillStyle(colorValue){return resolveDrawColor(colorValue)||sty()} function pset(x,y,colorIndex){const _cp=clipPush();const size=Math.max(1,Math.round(viewZoom));ctx.fillStyle=pixelFillStyle(colorIndex);ctx.fillRect(sx(x),sy(y),size,size);clipPop(_cp);return 0} function pget(x,y){const px=clamp(sx(x),0,c.width-1),py=clamp(sy(y),0,c.height-1),data=ctx.getImageData(px,py,1,1).data;if(data[3]===0)return-1;for(let i=0;i<projectRef.palette.length;i++){const rgb=hexToRgb(projectRef.palette[i]);if(rgb&&rgb.r===data[0]&&rgb.g===data[1]&&rgb.b===data[2])return i}return-1} function line(x0,y0,x1,y1,colorIndex){const _cp=clipPush();let ax=Math.round(Number(x0)||0),ay=Math.round(Number(y0)||0),bx=Math.round(Number(x1)||0),by=Math.round(Number(y1)||0);const dx=Math.abs(bx-ax),sxStep=ax<bx?1:-1,dy=-Math.abs(by-ay),syStep=ay<by?1:-1;let err=dx+dy;const size=Math.max(1,Math.round(viewZoom));ctx.fillStyle=pixelFillStyle(colorIndex);while(true){ctx.fillRect(sx(ax),sy(ay),size,size);if(ax===bx&&ay===by)break;const e2=err*2;if(e2>=dy){err+=dy;ax+=sxStep}if(e2<=dx){err+=dx;ay+=syStep}}clipPop(_cp);return 0}",
-	    "function rect(x0,y0,x1,y1,colorIndex){const left=Math.round(Math.min(Number(x0)||0,Number(x1)||0)),right=Math.round(Math.max(Number(x0)||0,Number(x1)||0)),top=Math.round(Math.min(Number(y0)||0,Number(y1)||0)),bottom=Math.round(Math.max(Number(y0)||0,Number(y1)||0));for(let x=left;x<=right;x++){pset(x,top,colorIndex);pset(x,bottom,colorIndex)}for(let y=top;y<=bottom;y++){pset(left,y,colorIndex);pset(right,y,colorIndex)}}function rectfill(x0,y0,a,b,colorIndex,outlineColor){const hasPaletteColor=colorIndex!=null;const left=Number(x0)||0;const top=Number(y0)||0;const right=hasPaletteColor?(Number(a)||0):left+(Number(a)||0);const bottom=hasPaletteColor?(Number(b)||0):top+(Number(b)||0);const x=Math.min(left,right),y=Math.min(top,bottom),w=Math.abs(right-left)+(hasPaletteColor?1:0),h=Math.abs(bottom-top)+(hasPaletteColor?1:0);ctx.fillStyle=hasPaletteColor?(resolveDrawColor(colorIndex)||sty()):sty();ctx.fillRect(sx(x),sy(y),Math.max(1,Math.round(w*viewZoom)),Math.max(1,Math.round(h*viewZoom)));if(outlineColor!=null)rect(x,y,x+w-1,y+h-1,outlineColor)}function circ(x,y,r,colorIndex){let cx=Math.round(Number(x)||0),cy=Math.round(Number(y)||0),rr=Math.max(0,Math.round(Number(r)||0));let px=rr,py=0,err=1-rr;while(px>=py){pset(cx+px,cy+py,colorIndex);pset(cx+py,cy+px,colorIndex);pset(cx-py,cy+px,colorIndex);pset(cx-px,cy+py,colorIndex);pset(cx-px,cy-py,colorIndex);pset(cx-py,cy-px,colorIndex);pset(cx+py,cy-px,colorIndex);pset(cx+px,cy-py,colorIndex);py++;if(err<0){err+=2*py+1}else{px--;err+=2*(py-px+1)}}}function circfill(x,y,r,colorIndex,outlineColor){const cx=Math.round(Number(x)||0),cy=Math.round(Number(y)||0),rr=Math.max(0,Math.round(Number(r)||0));for(let dy=-rr;dy<=rr;dy++){const span=Math.floor(Math.sqrt(Math.max(0,rr*rr-dy*dy)));line(cx-span,cy+dy,cx+span,cy+dy,colorIndex)}if(outlineColor!=null)circ(cx,cy,rr,outlineColor)}",
-	    "function default_font(font,size,colorValue){const fileMenuFont=normalizePrintFontName(projectRef.settings&&projectRef.settings.defaultPrintFont);defaultPrintState.font=resolvePrintFont(font,fileMenuFont);if(font==null||(typeof font==='string'&&font.trim().toLowerCase()==='nil'))defaultPrintState.font=null;if(size==null||(typeof size==='string'&&size.trim().toLowerCase()==='nil'))defaultPrintState.size=null;else defaultPrintState.size=Math.max(1,Number(size)||12);if(colorValue==null||(typeof colorValue==='string'&&colorValue.trim().toLowerCase()==='nil'))defaultPrintState.color=null;else{const parsed=resolvePrintColor(colorValue);defaultPrintState.color=parsed!=null?parsed:null}return 0}function printTextSegments(text,fill){const source=String(text),segments=[];let segment='',segmentFill=fill;const flush=()=>{if(segment){segments.push({text:segment,fill:segmentFill});segment=''}};for(let i=0;i<source.length;i++){const code=source.charCodeAt(i);if(code>=0&&code<=31&&projectRef.palette[code]){flush();segmentFill=paletteColor(code)}else segment+=source[i]}flush();return segments.length?segments:[{text:'',fill}]}function print(t,a,b,c,d,e,f,g){const _cp=clipPush();const oldFill=ctx.fillStyle,oldStroke=ctx.strokeStyle;const fileMenuFont=normalizePrintFontName(projectRef.settings&&projectRef.settings.defaultPrintFont);const defaultFont=defaultPrintState.font||fileMenuFont;const defaultFontSize=defaultPrintState.size==null?12:defaultPrintState.size;const defaultFill=defaultPrintState.color??sty();let text=t,x=0,y=0,fontSize=defaultFontSize,fill=defaultFill,outline=null,font=defaultFont;if(arguments.length>=4&&typeof a==='number'&&typeof b==='number'&&typeof c==='number'){fontSize=(a==null||String(a).trim().toLowerCase()==='nil')?defaultFontSize:(Number(a)||defaultFontSize);x=b;y=c;const parsedFill=resolvePrintColor(d);if(parsedFill!=null)fill=parsedFill;outline=resolvePrintColor(e);font=resolvePrintFont(f,defaultFont)}else if(a!=null&&b!=null&&c!=null&&typeof a==='number'&&typeof b==='number'&&typeof c==='number'){x=0;y=0;fill='rgb('+((a|0))+','+((b|0))+','+((c|0))+')'}else if(typeof a==='string'||(typeof a==='number'&&(b==null||typeof b!=='number'||c!=null))){const parsedFill=resolvePrintColor(a);if(parsedFill!=null)fill=parsedFill;outline=resolvePrintColor(b)}else{if(typeof a==='number'){x=a;y=(typeof b==='number')?b:0}else{if(a!=null)fontSize=(Number(a)||defaultFontSize);x=(typeof b==='number')?b:0;y=(typeof c==='number')?c:0}if(typeof a!=='number'){outline=resolvePrintColor(b);const parsedFill=resolvePrintColor(c);if(parsedFill!=null)fill=parsedFill}}fontSize=Math.max(1,Math.round(fontSize*viewZoom));const fontFamily=String.fromCharCode(34)+String(font).replace(new RegExp(String.fromCharCode(34),'g'),String.fromCharCode(92,34))+String.fromCharCode(34);ctx.font=fontSize+'px '+fontFamily;ctx.textAlign='left';ctx.textBaseline='top';const dx=Math.round(sx(x)),dy=Math.round(sy(y));ctx.lineWidth=Math.max(1,Math.round(viewZoom));let cursorX=dx;for(const part of printTextSegments(text,fill)){if(!part.text)continue;if(outline!=null){ctx.strokeStyle=outline;ctx.strokeText(part.text,cursorX,dy)}ctx.fillStyle=part.fill;ctx.fillText(part.text,cursorX,dy);cursorX+=ctx.measureText(part.text).width}ctx.fillStyle=oldFill;ctx.strokeStyle=oldStroke;clipPop(_cp)}const print_=print;",
+	    "function toColorByte(value,fallback){const n=Number(value);if(!Number.isFinite(n))return fallback|0;return Math.max(0,Math.min(255,Math.round(n)))|0} function color(r,g,b){const prev={r:col.r,g:col.g,b:col.b};col={r:toColorByte(r,col.r),g:toColorByte(g,col.g),b:toColorByte(b,col.b)};const next='rgb('+col.r+','+col.g+','+col.b+')';lastColorCall={value:next,prev};return next} function sty(){return 'rgb('+col.r+','+col.g+','+col.b+')'} function normalizePalColorToken(value){return String(value||'').trim().toLowerCase()} function basePaletteColor(index){const value=projectRef.palette[index|0];return value||sty()} function applyPalRemap(index,colorValue){if(Number.isFinite(index)&&palIndexRemap.has(index|0))return palIndexRemap.get(index|0);if(!palColorRemap.size)return colorValue;const token=normalizePalColorToken(colorValue);if(token&&palColorRemap.has(token))return palColorRemap.get(token);return colorValue} function paletteColor(index){return applyPalRemap(index|0,basePaletteColor(index))} function resolveDrawColor(value){if(value==null||value==='')return null;if(typeof value==='number'&&Number.isFinite(value))return paletteColor(value|0);const s=String(value).trim();if(/^\\d+$/.test(s))return paletteColor(parseInt(s,10));const token=normalizePalColorToken(s);return (token&&palColorRemap.has(token))?palColorRemap.get(token):(s||null)} function pal(from,to){if(arguments.length===0||(from==null&&to==null)){palIndexRemap.clear();palColorRemap.clear();return 0}const sourceRaw=String(from??'').trim();if(!sourceRaw)return 0;const sourceIsIndex=/^-?\\d+$/.test(sourceRaw);if(to==null||String(to).trim()===''){if(sourceIsIndex)palIndexRemap.delete(parseInt(sourceRaw,10)|0);else palColorRemap.delete(normalizePalColorToken(sourceRaw));return 0}const targetColor=resolveDrawColor(to);if(!targetColor)return 0;if(sourceIsIndex)palIndexRemap.set(parseInt(sourceRaw,10)|0,targetColor);else palColorRemap.set(normalizePalColorToken(sourceRaw),targetColor);return 0} function resolvePrintColor(value){if(value==null)return null;if(typeof value==='string'&&value.trim().toLowerCase()==='nil')return null;return resolveDrawColor(value)} function resolvePrintFont(value,fallbackFont){const raw=String(value??'').trim();if(!raw||raw.toLowerCase()==='nil')return fallbackFont||DEFAULT_PRINT_FONT;return normalizePrintFontName(raw)} function hexToRgb(value){const s=String(value||'').trim();if(/^#([0-9a-f]{3})$/i.test(s)){const m=s.slice(1);return{r:parseInt(m[0]+m[0],16),g:parseInt(m[1]+m[1],16),b:parseInt(m[2]+m[2],16)}}if(/^#([0-9a-f]{6})$/i.test(s)){return{r:parseInt(s.slice(1,3),16),g:parseInt(s.slice(3,5),16),b:parseInt(s.slice(5,7),16)}}const rgb=s.match(/^rgb\\((\\d+),\\s*(\\d+),\\s*(\\d+)\\)$/i);return rgb?{r:parseInt(rgb[1],10),g:parseInt(rgb[2],10),b:parseInt(rgb[3],10)}:null} function pixelFillStyle(colorValue){return resolveDrawColor(colorValue)||sty()} function pset(x,y,colorIndex){const _cp=clipPush();const size=Math.max(1,Math.round(viewZoom));ctx.fillStyle=pixelFillStyle(colorIndex);ctx.fillRect(sx(x),sy(y),size,size);clipPop(_cp);return 0} function pget(x,y){const px=clamp(sx(x),0,c.width-1),py=clamp(sy(y),0,c.height-1),data=ctx.getImageData(px,py,1,1).data;if(data[3]===0)return-1;for(let i=0;i<projectRef.palette.length;i++){const rgb=hexToRgb(projectRef.palette[i]);if(rgb&&rgb.r===data[0]&&rgb.g===data[1]&&rgb.b===data[2])return i}return-1} function line(x0,y0,x1,y1,colorIndex){const _cp=clipPush();let ax=Math.round(Number(x0)||0),ay=Math.round(Number(y0)||0),bx=Math.round(Number(x1)||0),by=Math.round(Number(y1)||0);const dx=Math.abs(bx-ax),sxStep=ax<bx?1:-1,dy=-Math.abs(by-ay),syStep=ay<by?1:-1;let err=dx+dy;const size=Math.max(1,Math.round(viewZoom));ctx.fillStyle=pixelFillStyle(colorIndex);if(viewZoom===1&&(ax===bx||ay===by)){ctx.fillRect(sx(Math.min(ax,bx)),sy(Math.min(ay,by)),dx+1,1-dy);clipPop(_cp);return 0}while(true){ctx.fillRect(sx(ax),sy(ay),size,size);if(ax===bx&&ay===by)break;const e2=err*2;if(e2>=dy){err+=dy;ax+=sxStep}if(e2<=dx){err+=dx;ay+=syStep}}clipPop(_cp);return 0}",
+	    "function rect(x0,y0,x1,y1,colorIndex){const left=Math.round(Math.min(Number(x0)||0,Number(x1)||0)),right=Math.round(Math.max(Number(x0)||0,Number(x1)||0)),top=Math.round(Math.min(Number(y0)||0,Number(y1)||0)),bottom=Math.round(Math.max(Number(y0)||0,Number(y1)||0));for(let x=left;x<=right;x++){pset(x,top,colorIndex);pset(x,bottom,colorIndex)}for(let y=top;y<=bottom;y++){pset(left,y,colorIndex);pset(right,y,colorIndex)}}function rectfill(x0,y0,a,b,colorIndex,outlineColor){const hasPaletteColor=colorIndex!=null;const left=Number(x0)||0;const top=Number(y0)||0;const right=hasPaletteColor?(Number(a)||0):left+(Number(a)||0);const bottom=hasPaletteColor?(Number(b)||0):top+(Number(b)||0);const x=Math.min(left,right),y=Math.min(top,bottom),w=Math.abs(right-left)+(hasPaletteColor?1:0),h=Math.abs(bottom-top)+(hasPaletteColor?1:0);ctx.fillStyle=hasPaletteColor?(resolveDrawColor(colorIndex)||sty()):sty();ctx.fillRect(sx(x),sy(y),Math.max(1,Math.round(w*viewZoom)),Math.max(1,Math.round(h*viewZoom)));if(outlineColor!=null)rect(x,y,x+w-1,y+h-1,outlineColor)}function circ(x,y,r,colorIndex){const active=clipPush();drawCircle(ctx,sx,sy,viewZoom,pixelFillStyle(colorIndex),x,y,r);clipPop(active)}function circfill(x,y,r,colorIndex,outlineColor){const cx=Math.round(Number(x)||0),cy=Math.round(Number(y)||0),rr=Math.max(0,Math.round(Number(r)||0));for(let dy=-rr;dy<=rr;dy++){const span=Math.floor(Math.sqrt(Math.max(0,rr*rr-dy*dy)));line(cx-span,cy+dy,cx+span,cy+dy,colorIndex)}if(outlineColor!=null)circ(cx,cy,rr,outlineColor)}",
+	    "function default_font(font,size,colorValue){const fileMenuFont=normalizePrintFontName(projectRef.settings&&projectRef.settings.defaultPrintFont);defaultPrintState.font=resolvePrintFont(font,fileMenuFont);if(font==null||(typeof font==='string'&&font.trim().toLowerCase()==='nil'))defaultPrintState.font=null;if(size==null||(typeof size==='string'&&size.trim().toLowerCase()==='nil'))defaultPrintState.size=null;else defaultPrintState.size=Math.max(1,Number(size)||12);if(colorValue==null||(typeof colorValue==='string'&&colorValue.trim().toLowerCase()==='nil'))defaultPrintState.color=null;else{const parsed=resolvePrintColor(colorValue);defaultPrintState.color=parsed!=null?parsed:null}return 0}function printTextSegments(text,fill){const source=String(text),segments=[];let segment='',segmentFill=fill;const flush=()=>{if(segment){segments.push({text:segment,fill:segmentFill});segment=''}};for(let i=0;i<source.length;i++){const code=source.charCodeAt(i);if(code>=0&&code<=31&&projectRef.palette[code]){flush();segmentFill=paletteColor(code)}else segment+=source[i]}flush();return segments.length?segments:[{text:'',fill}]}function print(t,a,b,c,d,e,f,g){const _cp=clipPush();const oldFill=ctx.fillStyle,oldStroke=ctx.strokeStyle;const fileMenuFont=normalizePrintFontName(projectRef.settings&&projectRef.settings.defaultPrintFont);const defaultFont=defaultPrintState.font||fileMenuFont;const defaultFontSize=defaultPrintState.size==null?12:defaultPrintState.size;const defaultFill=defaultPrintState.color??sty();let text=t,x=0,y=0,fontSize=defaultFontSize,fill=defaultFill,outline=null,font=defaultFont;if(arguments.length>=4&&typeof a==='number'&&typeof b==='number'&&typeof c==='number'){fontSize=(a==null||String(a).trim().toLowerCase()==='nil')?defaultFontSize:(Number(a)||defaultFontSize);x=b;y=c;const parsedFill=resolvePrintColor(d);if(parsedFill!=null)fill=parsedFill;outline=resolvePrintColor(e);font=resolvePrintFont(f,defaultFont)}else if(a!=null&&b!=null&&c!=null&&typeof a==='number'&&typeof b==='number'&&typeof c==='number'){x=0;y=0;fill='rgb('+((a|0))+','+((b|0))+','+((c|0))+')'}else if(typeof a==='string'||(typeof a==='number'&&(b==null||typeof b!=='number'||c!=null))){const parsedFill=resolvePrintColor(a);if(parsedFill!=null)fill=parsedFill;outline=resolvePrintColor(b)}else{if(typeof a==='number'){x=a;y=(typeof b==='number')?b:0}else{if(a!=null)fontSize=(Number(a)||defaultFontSize);x=(typeof b==='number')?b:0;y=(typeof c==='number')?c:0}if(typeof a!=='number'){outline=resolvePrintColor(b);const parsedFill=resolvePrintColor(c);if(parsedFill!=null)fill=parsedFill}}fontSize=Math.max(1,Math.round(fontSize*viewZoom));const fontFamily=String.fromCharCode(34)+String(font).replace(new RegExp(String.fromCharCode(34),'g'),String.fromCharCode(92,34))+String.fromCharCode(34);ctx.font=fontSize+'px '+fontFamily;ctx.textAlign='left';ctx.textBaseline='top';const dx=Math.round(sx(x)),dy=Math.round(sy(y));ctx.lineWidth=Math.max(1,Math.round(viewZoom));let cursorX=dx;const parts=printTextSegments(text,fill);for(let i=0;i<parts.length;i++){const part=parts[i];if(!part.text)continue;if(outline!=null){ctx.strokeStyle=outline;ctx.strokeText(part.text,cursorX,dy)}ctx.fillStyle=part.fill;ctx.fillText(part.text,cursorX,dy);if(i+1<parts.length)cursorX+=ctx.measureText(part.text).width}ctx.fillStyle=oldFill;ctx.strokeStyle=oldStroke;clipPop(_cp)}const print_=print;",
 	    "const runtimeSpriteCache=createCanvasCache();function getRuntimeSpriteCanvas(ref,w,h){const r=(typeof ref==='object')?ref:parseSpriteRef(ref);if(!r)return null;const folder=projectRef.spriteFolders[r.folder],s=folder&&folder.frames[r.frame];if(!s)return null;const canvasW=Math.max(1,Math.round(w||s.w)),canvasH=Math.max(1,Math.round(h||s.h));const key=r.folder+':'+r.frame+':'+canvasW+'x'+canvasH+':'+paletteSignature(palIndexRemap,palColorRemap);const cached=runtimeSpriteCache.get(key);if(cached)return cached;const spriteCanvas=document.createElement('canvas');spriteCanvas.width=canvasW;spriteCanvas.height=canvasH;const spriteCtx=spriteCanvas.getContext('2d');if(spriteCtx)spriteCtx.imageSmoothingEnabled=false;for(let yy=0;yy<s.h;yy++)for(let xx=0;xx<s.w;xx++){const p=s.pixels[yy][xx];if(p>=0&&projectRef.palette[p]){const x0=Math.round(xx*canvasW/s.w),x1=Math.round((xx+1)*canvasW/s.w),y0=Math.round(yy*canvasH/s.h),y1=Math.round((yy+1)*canvasH/s.h);spriteCtx.fillStyle=paletteColor(p);spriteCtx.fillRect(x0,y0,Math.max(1,x1-x0),Math.max(1,y1-y0))}}runtimeSpriteCache.set(key,spriteCanvas);return spriteCanvas}function drawInternalSpriteRuntime(ref,x,y,scaleX,scaleY,angleDeg,flip){scaleX=Number(scaleX);scaleY=Number(scaleY);if(!Number.isFinite(scaleX)||scaleX===0)scaleX=1;if(!Number.isFinite(scaleY)||scaleY===0)scaleY=1;const r=(typeof ref==='object')?ref:parseSpriteRef(ref);if(!r)return false;const folder=projectRef.spriteFolders[r.folder],s=folder&&folder.frames[r.frame];if(!s)return false;const drawW=Math.max(1,Math.round(s.w*Math.abs(scaleX)*viewZoom)),drawH=Math.max(1,Math.round(s.h*Math.abs(scaleY)*viewZoom));const spriteCanvas=getRuntimeSpriteCanvas(r,drawW,drawH);if(!spriteCanvas)return false;const dx=Math.round(sx(x)),dy=Math.round(sy(y));const hasRotate=Math.abs(Number(angleDeg)||0)>0.0001,scaleFlipX=scaleX<0?-1:1,scaleFlipY=scaleY<0?-1:1,shouldFlip=!!flip;ctx.imageSmoothingEnabled=false;if(!hasRotate&&!shouldFlip&&scaleFlipX===1&&scaleFlipY===1){ctx.drawImage(spriteCanvas,dx,dy);return true}const cx=dx+drawW/2,cy=dy+drawH/2;ctx.save();ctx.translate(cx,cy);if(hasRotate)ctx.rotate((Number(angleDeg)||0)*Math.PI/180);ctx.scale((shouldFlip?-1:1)*scaleFlipX,scaleFlipY);ctx.drawImage(spriteCanvas,Math.round(-drawW/2),Math.round(-drawH/2));ctx.restore();return true}",
 	    "function percentScale(value){const n=Number(value);if(!Number.isFinite(n)||n===0)return 1;if(n>0)return Math.max(0.001,1+(n*0.09));return Math.max(0.001,1+(n/100));}function spr(v,x,y,flip){const _cp=clipPush();if(typeof v==='number')v=String(v);const r=parseSpriteRef(v);if(r){drawInternalSpriteRuntime(r,x,y,1,1,0,!!flip);clipPop(_cp);return;}if(isImageLike(v)){clipPop(_cp);return;}clipPop(_cp);}function sspr(v,x,y,w,h,center,flip){const _cp=clipPush();if(typeof v==='number')v=String(v);const r=parseSpriteRef(v);if(r){const folder=projectRef.spriteFolders[r.folder],sp=folder&&folder.frames[r.frame];if(sp){const scaleX=percentScale(w),scaleY=percentScale(h);let dx=Number(x)||0,dy=Number(y)||0;if(center===true){dx-=((sp.w*Math.abs(scaleX))-sp.w)/2;dy-=((sp.h*Math.abs(scaleY))-sp.h)/2}drawInternalSpriteRuntime(r,dx,dy,scaleX,scaleY,0,!!flip);}clipPop(_cp);return;}if(isImageLike(v)){clipPop(_cp);return;}clipPop(_cp);}function r_spr(v,x,y,angle,flip){const _cp=clipPush();if(typeof v==='number')v=String(v);const r=parseSpriteRef(v);if(r){drawInternalSpriteRuntime(r,x,y,1,1,angle,!!flip);clipPop(_cp);return;}if(isImageLike(v)){clipPop(_cp);return;}clipPop(_cp);}function animate(ref,x,y,speed){const _cp=clipPush();const s=String(ref||'').trim();const m=s.match(/^(\d+)/);const base=m?parseInt(m[1],10):(typeof ref==='number'?ref:NaN);if(!Number.isFinite(base)){spr(ref,x,y);clipPop(_cp);return;}const folder=projectRef.spriteFolders[base];if(!folder||!folder.frames||!folder.frames.length){spr(ref,x,y);clipPop(_cp);return;}const spd=Math.max(0.01,Number(speed)||6);const idx=Math.floor((performance.now()/1000)*spd)%folder.frames.length;drawInternalSpriteRuntime({folder:base,frame:idx},x,y,1,1);clipPop(_cp);}",
-	    "function mget(x,y,l,m){x=Math.floor(Number(x)||0);y=Math.floor(Number(y)||0);l=l==null?0:l|0;m=m==null?0:m|0;const mapObj=projectRef.maps[m];if(!mapObj||x<0||y<0||x>=projectRef.project.map_w||y>=projectRef.project.map_h)return 0;const lay=mapObj.layers[l];return lay?lay.data[y][x]||0:0} function mset(x,y,tile,l,m){x|=0;y|=0;tile|=0;l=l==null?0:l|0;m=m==null?0:m|0;const mapObj=projectRef.maps[m];if(!mapObj||x<0||y<0||x>=projectRef.project.map_w||y>=projectRef.project.map_h)return;const lay=mapObj.layers[l];if(lay)lay.data[y][x]=tile}",
+	    "function mget(x,y,l,m){x=Math.floor(Number(x)||0);y=Math.floor(Number(y)||0);l=l==null?0:l|0;m=m==null?0:m|0;const mapObj=projectRef.maps[m];if(!mapObj||x<0||y<0||x>=projectRef.project.map_w||y>=projectRef.project.map_h)return 0;const lay=mapObj.layers[l];return lay?lay.data[y][x]||0:0} function mset(x,y,tile,l,m){x|=0;y|=0;tile|=0;l=l==null?0:l|0;m=m==null?0:m|0;const mapObj=projectRef.maps[m];if(!mapObj||x<0||y<0||x>=projectRef.project.map_w||y>=projectRef.project.map_h)return;const lay=mapObj.layers[l];if(lay&&lay.data[y][x]!==tile){lay.data[y][x]=tile;mapRenderer.invalidate(m,l,x,y)}}",
     "function fget(tile,flag){const d=projectRef.tileDefs[tile|0];return !!(d&&d.flags&&d.flags[flag|0])}function tileAt(x,y,l,m){return mget(Math.floor((Number(x)||0)/projectRef.project.tile_w),Math.floor((Number(y)||0)/projectRef.project.tile_h),l,m)}function solid(x,y,l,m){m=m==null?0:m|0;const mapObj=projectRef.maps[m];if(!mapObj)return false;if(l!=null)return fget(tileAt(x,y,l,m),0);for(let i=0;i<mapObj.layers.length;i++){const layer=mapObj.layers[i];if(!layer||layer.visible===false)continue;if(fget(tileAt(x,y,i,m),0))return true}return false}const wall=solid;",
-    "function pmap(mi,mx,my,sx0,sy0,mw,mh,sl,el){mi=mi==null?0:mi|0;const mapObj=projectRef.maps[mi];if(!mapObj)return;const totalLayers=mapObj.layers.length;mx=mx==null?0:mx|0;my=my==null?0:my|0;sx0=Number(sx0)||0;sy0=Number(sy0)||0;mw=mw==null?projectRef.project.map_w:mw|0;mh=mh==null?projectRef.project.map_h:mh|0;sl=sl==null?0:sl|0;el=el==null?Math.max(0,totalLayers-1):el|0;const [left,right]=visibleTileRange(sx(sx0),viewZoom*projectRef.project.tile_w,c.width,mw),[top,bottom]=visibleTileRange(sy(sy0),viewZoom*projectRef.project.tile_h,c.height,mh),animTime=performance.now();for(let li=Math.max(0,sl);li<=Math.min(totalLayers-1,el);li++){const layer=mapObj.layers[li];if(!layer||layer.visible===false)continue;for(let yy=top;yy<bottom;yy++)for(let xx=left;xx<right;xx++){const gx=mx+xx,gy=my+yy;if(gx<0||gy<0||gx>=projectRef.project.map_w||gy>=projectRef.project.map_h)continue;const tid=layer.data[gy][gx]||0,def=projectRef.tileDefs[tid];if(!tid||!def)continue;const wx=sx0+xx*projectRef.project.tile_w,wy=sy0+yy*projectRef.project.tile_h;const x0=sx(wx),y0=sy(wy),x1=sx(wx+projectRef.project.tile_w),y1=sy(wy+projectRef.project.tile_h);const tileW=Math.max(1,x1-x0),tileH=Math.max(1,y1-y0);if(def.bgEnabled!==false){ctx.fillStyle=def.bg||'#444';ctx.fillRect(x0,y0,tileW,tileH)}let sr=parseSpriteRef(def.source||'');if(def.animated){const folderIndex=resolveAnimatedTileFolderIndex(def,projectRef.spriteFolders),folder=folderIndex==null?null:projectRef.spriteFolders[folderIndex],speed=Math.max(0.1,Number(def.animSpeed)||6);if(folder&&folder.frames&&folder.frames.length)sr={folder:folderIndex,frame:Math.floor((animTime/1000)*speed)%folder.frames.length};}if(sr){const folder=projectRef.spriteFolders[sr.folder],sp=folder&&folder.frames[sr.frame];if(sp){drawInternalSpriteRuntime(sr,wx,wy,projectRef.project.tile_w/sp.w,projectRef.project.tile_h/sp.h);continue;}}}}}function map(mi,sx0,sy0,layer){mi=mi==null?0:mi|0;const mapObj=projectRef.maps[mi];if(!mapObj)return;const totalLayers=mapObj.layers.length;const sl=layer==null?0:layer|0;const el=layer==null?Math.max(0,totalLayers-1):sl;pmap(mi,0,0,sx0,sy0,projectRef.project.map_w,projectRef.project.map_h,sl,el)}",
+    `const mapRenderer=createMapRenderer();
+    function pmap(mi,mx,my,ox,oy,mw,mh,sl,el){
+      const {tile_w:tw,tile_h:th,map_w:cols,map_h:rows}=projectRef.project;
+      const time=performance.now(), sprites=new Map();
+      function paint(target,id,def,x,y,w,h){
+        if(def.bgEnabled!==false){
+          target.fillStyle=def.bg||'#444';
+          target.fillRect(x,y,w,h);
+        }
+        if(!sprites.has(id)){
+          let ref=parseSpriteRef(def.source||'');
+          if(def.animated){
+            const index=resolveAnimatedTileFolderIndex(def,projectRef.spriteFolders);
+            const frames=index==null?null:projectRef.spriteFolders[index]?.frames;
+            if(frames?.length) ref={folder:index,frame:Math.floor(time/1000*Math.max(0.1,Number(def.animSpeed)||6))%frames.length};
+          }
+          const sprite=ref && projectRef.spriteFolders[ref.folder]?.frames[ref.frame];
+          sprites.set(id,sprite?getRuntimeSpriteCanvas(ref,Math.max(1,Math.round(sprite.w*(tw/sprite.w)*viewZoom)),Math.max(1,Math.round(sprite.h*(th/sprite.h)*viewZoom))):null);
+        }
+        const sprite=sprites.get(id);
+        if(sprite) target.drawImage(sprite,x,y);
+      }
+      mapRenderer.draw(projectRef,ctx,mi|0,mx|0,my|0,Number(ox)||0,Number(oy)||0,
+        mw==null?cols:mw|0,mh==null?rows:mh|0,sl,el,sx,sy,viewZoom,palIndexRemap.size||palColorRemap.size,paint);
+    }
+    function map(mi,ox,oy,layer){pmap(mi,0,0,ox,oy,null,null,layer,layer)}`,
     "function attachJoy(root,knob,idx){const R=52,KR=21;function setKnob(nx,ny){knob.style.left='calc(50% + '+(nx*R)+'px)';knob.style.top='calc(50% + '+(ny*R)+'px)';knob.style.marginLeft='-'+KR+'px';knob.style.marginTop='-'+KR+'px';}function update(clientX,clientY){const rect=root.getBoundingClientRect();const cx=rect.left+rect.width/2,cy=rect.top+rect.height/2,dx=clientX-cx,dy=clientY-cy;const len=Math.hypot(dx,dy)||1,m=Math.min(R,len);input.joy[idx].x=clamp((dx/len)*(m/R),-1,1);input.joy[idx].y=clamp((dy/len)*(m/R),-1,1);setKnob(input.joy[idx].x,input.joy[idx].y);}function up(){input.joy[idx].down=false;input.joy[idx].x=0;input.joy[idx].y=0;setKnob(0,0)}root.addEventListener('pointerdown',e=>{root.setPointerCapture(e.pointerId);input.joy[idx].down=true;update(e.clientX,e.clientY);e.preventDefault()});root.addEventListener('pointermove',e=>{if(!input.joy[idx].down)return;update(e.clientX,e.clientY);e.preventDefault()});['pointerup','pointercancel','pointerleave','lostpointercapture'].forEach(type=>root.addEventListener(type,e=>{up();e.preventDefault()}));setKnob(0,0);return{reset:up}}",
     "function syncLeftMovementInput(){const mode=(projectRef.settings&&projectRef.settings.movementInput)==='dpad'?'dpad':'left_joystick';if(mode!=='dpad')return;input.joy[0].x=(input.btnDpad[3]?1:0)-(input.btnDpad[2]?1:0);input.joy[0].y=(input.btnDpad[1]?1:0)-(input.btnDpad[0]?1:0)}",
     "const leftJoy=attachJoy(document.getElementById('joyL'),document.getElementById('knobL'),0),rightJoy=attachJoy(document.getElementById('joyR'),document.getElementById('knobR'),1);document.querySelectorAll('.symbtn').forEach(btn=>{const id=(+btn.dataset.btn)-4;btn.addEventListener('pointerdown',e=>{btn.setPointerCapture(e.pointerId);setBtnSource('btnFace',id,true);e.preventDefault()});['pointerup','pointercancel','lostpointercapture'].forEach(type=>btn.addEventListener(type,e=>{setBtnSource('btnFace',id,false);e.preventDefault()}))});document.querySelectorAll('.sysbtn').forEach(btn=>{const id=Math.max(0,Math.min(3,(+btn.dataset.btn)-8));btn.addEventListener('pointerdown',e=>{btn.setPointerCapture(e.pointerId);setBtnSource('btnSystem',id,true);e.preventDefault()});['pointerup','pointercancel','lostpointercapture'].forEach(type=>btn.addEventListener(type,e=>{setBtnSource('btnSystem',id,false);e.preventDefault()}))});document.querySelectorAll('.dpadBtn').forEach(btn=>{const id=+btn.dataset.dpadBtn;btn.addEventListener('pointerdown',e=>{btn.setPointerCapture(e.pointerId);setBtnSource('btnDpad',id,true);e.preventDefault()});['pointerup','pointercancel','lostpointercapture'].forEach(type=>btn.addEventListener(type,e=>{setBtnSource('btnDpad',id,false);e.preventDefault()}))});['pointerdown','pointermove'].forEach(type=>c.addEventListener(type,e=>{updateMouse(e,false);if(type==='pointerdown'){try{c.setPointerCapture(e.pointerId)}catch{}}if(type==='pointerdown'||e.pointerType==='touch')e.preventDefault()},{passive:false}));['pointerup','pointercancel','lostpointercapture'].forEach(type=>c.addEventListener(type,e=>{updateMouse(e,true);e.preventDefault()},{passive:false}));c.addEventListener('contextmenu',e=>e.preventDefault());function normalizeKeyName(value){const s=String(value??'').trim().toLowerCase();if(!s)return '';const aliases={spacebar:'space',' ':'space',esc:'escape',return:'enter',ctrl:'ctrl',control:'ctrl',left:'left',right:'right',up:'up',down:'down'};return aliases[s]||s}function eventKeyNames(e){const names=new Set();const key=normalizeKeyName(e.key);if(key)names.add(key);const code=String(e.code||'');if(/^Key[A-Z]$/.test(code))names.add(code.slice(3).toLowerCase());else if(/^Digit\\d$/.test(code))names.add(code.slice(5));else if(/^Numpad\\d$/.test(code))names.add(code.slice(6));const codeMap={Space:['space'],Tab:['tab'],Enter:['enter'],Escape:['escape'],Backspace:['backspace'],Delete:['delete'],Insert:['insert'],Home:['home'],End:['end'],PageUp:['pageup'],PageDown:['pagedown'],ArrowUp:['up'],ArrowDown:['down'],ArrowLeft:['left'],ArrowRight:['right'],Minus:['-'],Equal:['='],BracketLeft:['['],BracketRight:[']'],Backslash:['\\\\'],Semicolon:[';'],Quote:[\"'\"],Comma:[','],Period:['.'],Slash:['/'],Backquote:['`'],ControlLeft:['lctrl','ctrl'],ControlRight:['rctrl','ctrl'],ShiftLeft:['lshift','shift'],ShiftRight:['rshift','shift'],AltLeft:['lalt','alt'],AltRight:['ralt','alt'],MetaLeft:['lmeta','meta'],MetaRight:['rmeta','meta']};(codeMap[code]||[]).forEach(name=>names.add(name));if(/^F\\d{1,2}$/.test(code))names.add(code.toLowerCase());return names}function shouldCaptureKeyboard(e){const target=e.target;if(target&&target.isContentEditable)return false;const tag=target&&target.tagName;return tag!=='INPUT'&&tag!=='TEXTAREA'&&tag!=='SELECT'}const movementKeyMap={ArrowUp:0,KeyW:0,ArrowDown:1,KeyS:1,ArrowLeft:2,KeyA:2,ArrowRight:3,KeyD:3},actionKeyMap={KeyZ:0,KeyX:1,KeyC:2,KeyV:3};window.addEventListener('keydown',e=>{if(!shouldCaptureKeyboard(e))return;eventKeyNames(e).forEach(name=>keyDown.add(name));if(!e.repeat)eventKeyNames(e).forEach(name=>keyPressed.add(name));if(projectRef.settings&&projectRef.settings.touchOnly)return;const moveKey=movementKeyMap[e.code],actionKey=actionKeyMap[e.code];if(moveKey!=null){setBtnSource('btnDpad',moveKey,true);e.preventDefault()}if(actionKey!=null){setBtnSource('btnFace',actionKey,true);e.preventDefault()}},{passive:false});window.addEventListener('keyup',e=>{if(!shouldCaptureKeyboard(e))return;eventKeyNames(e).forEach(name=>keyDown.delete(name));if(projectRef.settings&&projectRef.settings.touchOnly)return;const moveKey=movementKeyMap[e.code],actionKey=actionKeyMap[e.code];if(moveKey!=null){setBtnSource('btnDpad',moveKey,false);e.preventDefault()}if(actionKey!=null){setBtnSource('btnFace',actionKey,false);e.preventDefault()}},{passive:false});window.addEventListener('blur',()=>{input.btnDpad.fill(0);input.btnFace.fill(0);input.btnSystem.fill(0);input.btn.fill(0);input.btnPrev.fill(0);input.btnp.fill(0);input.mouse.buttons=0;input.mouse.pressed=0;input.mouse.pointers.clear();keyDown.clear();keyPressed.clear();leftJoy.reset();rightJoy.reset();syncLeftMovementInput()});applyInputModeUI();",
@@ -12040,46 +12184,58 @@ function makeRuntime(){
     return {...geom,x:Number.isFinite(Number(ov.x))?Number(ov.x):geom.x,y:Number.isFinite(Number(ov.y))?Number(ov.y):geom.y,r:Math.max(1,r)};
   };
   function inspectorTransformRect(kind,x0,y0,x1,y1,colorIndex,options={}){
-    const seq=nextInspectorSequence(kind);
-    const key=drawInspectorKey(kind,seq);
     const left=Math.min(Number(x0)||0,Number(x1)||0), right=Math.max(Number(x0)||0,Number(x1)||0);
     const top=Math.min(Number(y0)||0,Number(y1)||0), bottom=Math.max(Number(y0)||0,Number(y1)||0);
-    const geom=applyOverrideToRect(key,{x:left,y:top,w:Math.abs(right-left)+1,h:Math.abs(bottom-top)+1});
-    const ov=getMergedInspectorOverride(key)||{};
-    const nextColor=ov.color!=null ? ov.color : colorIndex;
-    addInspectorObject({key,kind,label:`${kind} #${seq}`,shape:'rect',priority:2,x:geom.x,y:geom.y,w:geom.w,h:geom.h,canResize:true,sourceInfo:options.sourceInfo||null,sourceArgMap:options.sourceArgMap||{},sourceCallNames:options.sourceCallNames||[kind],colors:{color:nextColor}});
-    return {x0:geom.x,y0:geom.y,x1:geom.x+geom.w-1,y1:geom.y+geom.h-1,colorIndex:nextColor};
+    let geom={x:left,y:top,w:Math.abs(right-left)+1,h:Math.abs(bottom-top)+1};
+    if(trackDraws()){
+      const seq=nextInspectorSequence(kind);
+      const key=drawInspectorKey(kind,seq);
+      geom=applyOverrideToRect(key,geom);
+      const ov=getMergedInspectorOverride(key)||{};
+      if(ov.color!=null) colorIndex=ov.color;
+      addInspectorObject({key,kind,label:`${kind} #${seq}`,shape:'rect',priority:2,x:geom.x,y:geom.y,w:geom.w,h:geom.h,canResize:true,sourceInfo:options.sourceInfo||null,sourceArgMap:options.sourceArgMap||{},sourceCallNames:options.sourceCallNames||[kind],colors:{color:colorIndex}});
+    }
+    return {x0:geom.x,y0:geom.y,x1:geom.x+geom.w-1,y1:geom.y+geom.h-1,colorIndex};
   }
   function inspectorTransformRectFill(x0,y0,a,b,colorIndex,options={}){
-    const seq=nextInspectorSequence('rectfill');
-    const key=drawInspectorKey('rectfill',seq);
     const hasColor=colorIndex!=null;
     const left=Number(x0)||0, top=Number(y0)||0;
     const right=hasColor?(Number(a)||0):left+(Number(a)||0);
     const bottom=hasColor?(Number(b)||0):top+(Number(b)||0);
-    const geom=applyOverrideToRect(key,{x:Math.min(left,right),y:Math.min(top,bottom),w:Math.abs(right-left)+(hasColor?1:0),h:Math.abs(bottom-top)+(hasColor?1:0)});
-    const ov=getMergedInspectorOverride(key)||{};
-    const nextColor=ov.color!=null ? ov.color : colorIndex;
-    addInspectorObject({key,kind:'rectfill',label:`rectfill #${seq}`,shape:'rect',priority:2,x:geom.x,y:geom.y,w:geom.w,h:geom.h,canResize:true,sourceInfo:options.sourceInfo||null,sourceArgMap:options.sourceArgMap||{},sourceCallNames:options.sourceCallNames||['rectfill'],colors:{color:nextColor}});
-    return hasColor ? {x0:geom.x,y0:geom.y,a:geom.x+geom.w-1,b:geom.y+geom.h-1,colorIndex:nextColor} : {x0:geom.x,y0:geom.y,a:geom.w,b:geom.h,colorIndex:nextColor};
+    let geom={x:Math.min(left,right),y:Math.min(top,bottom),w:Math.abs(right-left)+(hasColor?1:0),h:Math.abs(bottom-top)+(hasColor?1:0)};
+    if(trackDraws()){
+      const seq=nextInspectorSequence('rectfill');
+      const key=drawInspectorKey('rectfill',seq);
+      geom=applyOverrideToRect(key,geom);
+      const ov=getMergedInspectorOverride(key)||{};
+      if(ov.color!=null) colorIndex=ov.color;
+      addInspectorObject({key,kind:'rectfill',label:`rectfill #${seq}`,shape:'rect',priority:2,x:geom.x,y:geom.y,w:geom.w,h:geom.h,canResize:true,sourceInfo:options.sourceInfo||null,sourceArgMap:options.sourceArgMap||{},sourceCallNames:options.sourceCallNames||['rectfill'],colors:{color:colorIndex}});
+    }
+    return hasColor ? {x0:geom.x,y0:geom.y,a:geom.x+geom.w-1,b:geom.y+geom.h-1,colorIndex} : {x0:geom.x,y0:geom.y,a:geom.w,b:geom.h,colorIndex};
   }
   function inspectorTransformLine(x0,y0,x1,y1,colorIndex,options={}){
-    const seq=nextInspectorSequence('line');
-    const key=drawInspectorKey('line',seq);
-    const geom=applyOverrideToLine(key,{x:Number(x0)||0,y:Number(y0)||0,w:(Number(x1)||0)-(Number(x0)||0),h:(Number(y1)||0)-(Number(y0)||0)});
-    const ov=getMergedInspectorOverride(key)||{};
-    const nextColor=ov.color!=null ? ov.color : colorIndex;
-    addInspectorObject({key,kind:'line',label:`line #${seq}`,shape:'line',priority:2,x:geom.x,y:geom.y,w:geom.w,h:geom.h,canResize:true,sourceInfo:options.sourceInfo||null,sourceArgMap:options.sourceArgMap||{},sourceCallNames:options.sourceCallNames||['line'],colors:{color:nextColor}});
-    return {x0:geom.x,y0:geom.y,x1:geom.x+geom.w,y1:geom.y+geom.h,colorIndex:nextColor};
+    let geom={x:Number(x0)||0,y:Number(y0)||0,w:(Number(x1)||0)-(Number(x0)||0),h:(Number(y1)||0)-(Number(y0)||0)};
+    if(trackDraws()){
+      const seq=nextInspectorSequence('line');
+      const key=drawInspectorKey('line',seq);
+      geom=applyOverrideToLine(key,geom);
+      const ov=getMergedInspectorOverride(key)||{};
+      if(ov.color!=null) colorIndex=ov.color;
+      addInspectorObject({key,kind:'line',label:`line #${seq}`,shape:'line',priority:2,x:geom.x,y:geom.y,w:geom.w,h:geom.h,canResize:true,sourceInfo:options.sourceInfo||null,sourceArgMap:options.sourceArgMap||{},sourceCallNames:options.sourceCallNames||['line'],colors:{color:colorIndex}});
+    }
+    return {x0:geom.x,y0:geom.y,x1:geom.x+geom.w,y1:geom.y+geom.h,colorIndex};
   }
   function inspectorTransformCircle(kind,x,y,r,colorIndex,options={}){
-    const seq=nextInspectorSequence(kind);
-    const key=drawInspectorKey(kind,seq);
-    const geom=applyOverrideToCircle(key,{x:Number(x)||0,y:Number(y)||0,r:Math.max(1,Number(r)||1)});
-    const ov=getMergedInspectorOverride(key)||{};
-    const nextColor=ov.color!=null ? ov.color : colorIndex;
-    addInspectorObject({key,kind,label:`${kind} #${seq}`,shape:'circle',priority:2,x:geom.x,y:geom.y,w:geom.r*2,h:geom.r*2,r:geom.r,canResize:true,sourceInfo:options.sourceInfo||null,sourceArgMap:options.sourceArgMap||{},sourceCallNames:options.sourceCallNames||[kind],colors:{color:nextColor}});
-    return {x:geom.x,y:geom.y,r:geom.r,colorIndex:nextColor};
+    let geom={x:Number(x)||0,y:Number(y)||0,r:Math.max(1,Number(r)||1)};
+    if(trackDraws()){
+      const seq=nextInspectorSequence(kind);
+      const key=drawInspectorKey(kind,seq);
+      geom=applyOverrideToCircle(key,geom);
+      const ov=getMergedInspectorOverride(key)||{};
+      if(ov.color!=null) colorIndex=ov.color;
+      addInspectorObject({key,kind,label:`${kind} #${seq}`,shape:'circle',priority:2,x:geom.x,y:geom.y,w:geom.r*2,h:geom.r*2,r:geom.r,canResize:true,sourceInfo:options.sourceInfo||null,sourceArgMap:options.sourceArgMap||{},sourceCallNames:options.sourceCallNames||[kind],colors:{color:colorIndex}});
+    }
+    return {x:geom.x,y:geom.y,r:geom.r,colorIndex};
   }
   function inspectorPreparePrint(text,x,y,fontSize,fill,outline,font,options={}){
     const seq=nextInspectorSequence('print');
@@ -12178,6 +12334,7 @@ function makeRuntime(){
     addInspectorObject({key,kind,label:`${kind}${displayText?`: ${displayText}`:''}`,shape:isCircle?'circle':'rect',priority:kind==='arrange'?3:5,x,y,w,h,r:isCircle?r:0,canResize:true,text:displayText,colors});
   }
   let needsSource=false;
+  function trackDraws(){ return needsSource || inspectorCaptureMode==='static' || inspectorEnabled; }
   function updateSourceTracking(){
     // Print and sprite overrides may use source-line keys even when the inspector is closed.
     needsSource=inspectorEnabled || Object.keys(layoutOverrides).length>0 || Object.keys(inspectorCodeOverrides).length>0;
@@ -12480,6 +12637,7 @@ function makeRuntime(){
   function basePaletteColor(index){ const value=projectRef.palette[index|0]; return value||sty(); }
   function applyPalRemap(index,colorValue){
     if(Number.isFinite(index) && palIndexRemap.has(index|0)) return palIndexRemap.get(index|0);
+    if(!palColorRemap.size) return colorValue;
     const token=normalizePalColorToken(colorValue);
     if(token && palColorRemap.has(token)) return palColorRemap.get(token);
     return colorValue;
@@ -12574,6 +12732,11 @@ function makeRuntime(){
     let err=dx+dy;
     const size=Math.max(1,Math.round(viewZoom));
     ctx.fillStyle=pixelFillStyle(colorIndex);
+    if(viewZoom===1 && (ax===bx || ay===by)){
+      ctx.fillRect(sx(Math.min(ax,bx)),sy(Math.min(ay,by)),dx+1,1-dy);
+      clipPop(_cp);
+      return;
+    }
     while(true){
       ctx.fillRect(sx(ax),sy(ay),size,size);
       if(ax===bx && ay===by) break;
@@ -12609,17 +12772,11 @@ function makeRuntime(){
     if(outlineColor!=null) rect(x,y,x+w-1,y+h-1,outlineColor);
     clipPop(_cp);
   }
+  const drawCircle=createCircleRenderer();
   function circ(x,y,r,colorIndex){
-    const _cp=clipPush();
-    let cx=Math.round(Number(x)||0), cy=Math.round(Number(y)||0), rr=Math.max(0,Math.round(Number(r)||0));
-    let px=rr, py=0, err=1-rr;
-    while(px>=py){
-      pset(cx+px,cy+py,colorIndex); pset(cx+py,cy+px,colorIndex); pset(cx-py,cy+px,colorIndex); pset(cx-px,cy+py,colorIndex);
-      pset(cx-px,cy-py,colorIndex); pset(cx-py,cy-px,colorIndex); pset(cx+py,cy-px,colorIndex); pset(cx+px,cy-py,colorIndex);
-      py++;
-      if(err<0){ err += 2*py+1; } else { px--; err += 2*(py-px+1); }
-    }
-    clipPop(_cp);
+    const active=clipPush();
+    drawCircle(ctx,sx,sy,viewZoom,pixelFillStyle(colorIndex),x,y,r);
+    clipPop(active);
   }
   function circfill(x,y,r,colorIndex,outlineColor){
     const _cp=clipPush();
@@ -12694,15 +12851,13 @@ function makeRuntime(){
         if(parsedFill!=null) fill=parsedFill;
       }
     }
-    const sourceInfo=pendingPrintSourceInfo||luaCallerSourceInfo(2);
+    let inspectInfo;
+    if(trackDraws()){
+      const sourceInfo=pendingPrintSourceInfo||luaCallerSourceInfo(2);
+      inspectInfo=inspectorPreparePrint(text,x,y,fontSize,fill,outline,font,{sourceInfo,sourceArgMap});
+      ({x,y,fontSize,fill,outline,font}=inspectInfo);
+    }
     pendingPrintSourceInfo=null;
-    const inspectInfo=inspectorPreparePrint(text,x,y,fontSize,fill,outline,font,{sourceInfo,sourceArgMap});
-    x=inspectInfo.x;
-    y=inspectInfo.y;
-    fontSize=inspectInfo.fontSize;
-    fill=inspectInfo.fill;
-    outline=inspectInfo.outline;
-    font=inspectInfo.font;
     const baseFontSize=Math.max(1,fontSize);
     fontSize=Math.max(1,Math.round(baseFontSize*viewZoom));
     const fontFamily=String.fromCharCode(34)+String(font).replace(new RegExp(String.fromCharCode(34),'g'),String.fromCharCode(92,34))+String.fromCharCode(34);
@@ -12713,14 +12868,15 @@ function makeRuntime(){
     ctx.lineWidth=Math.max(1,Math.round(viewZoom));
     let cursorX=dx;
     const textSegments=printTextSegments(text, fill);
-    for(const part of textSegments){
+    for(let i=0;i<textSegments.length;i++){
+      const part=textSegments[i];
       if(!part.text) continue;
       if(outline!=null){ ctx.strokeStyle=outline; ctx.strokeText(part.text,cursorX,dy); }
       ctx.fillStyle=part.fill;
       ctx.fillText(part.text,cursorX,dy);
-      cursorX+=ctx.measureText(part.text).width;
+      if(inspectInfo || i+1<textSegments.length) cursorX+=ctx.measureText(part.text).width;
     }
-    inspectorRecordPrint(inspectInfo, (cursorX-dx)/Math.max(0.001,viewZoom), baseFontSize);
+    if(inspectInfo) inspectorRecordPrint(inspectInfo, (cursorX-dx)/Math.max(0.001,viewZoom), baseFontSize);
     ctx.fillStyle=oldFill;
     ctx.strokeStyle=oldStroke;
     clipPop(_cp);
@@ -12814,10 +12970,74 @@ function makeRuntime(){
     return signature;
   }
   function percentScale(value){ const n=Number(value); if(!Number.isFinite(n)||n===0) return 1; if(n>0) return Math.max(0.001,1+(n*0.09)); return Math.max(0.001,1+(n/100)); }
-  function spr(fileOrIndex,x,y,flip=false){ const _cp=clipPush(); const s=String(fileOrIndex??'').trim(); const sourceInfo=luaCallerSourceInfo(2); const sourceVars={source:fileOrIndex,x:Number(x)||0,y:Number(y)||0,flip:!!flip}; const sourceArgMap={source:1,x:2,y:3,flip:4}; const sourceCallNames=['spr']; const ref=(typeof fileOrIndex==='number'&&Number.isFinite(fileOrIndex))?{folder:fileOrIndex|0,frame:0}:parseSpriteRef(s); if(ref){ const folder=projectRef.spriteFolders[ref.folder], sp=folder&&folder.frames[ref.frame]; if(sp){ const inspect=inspectorPrepareSprite('spr',fileOrIndex,Number(x)||0,Number(y)||0,sp.w,sp.h,{sourceInfo,flip,sourceVars,sourceArgMap,sourceCallNames}); drawInternalSpriteRuntime(ref,inspect.x,inspect.y,inspect.w/Math.max(1,sp.w),inspect.h/Math.max(1,sp.h),0,inspect.flip); inspectorRecordSprite(inspect); } clipPop(_cp); return; } if(isImageLike(s)){ const a=getImg(s); if(a&&a.loaded){ const inspect=inspectorPrepareSprite('spr',s,Number(x)||0,Number(y)||0,a.img.width,a.img.height,{sourceInfo,flip,sourceVars:{...sourceVars,source:s},sourceArgMap,sourceCallNames}); drawImageRuntime(a.img,inspect.x,inspect.y,inspect.w/Math.max(1,a.img.width),inspect.h/Math.max(1,a.img.height),0,inspect.flip); inspectorRecordSprite(inspect); } clipPop(_cp); return; } clipPop(_cp); }
-  function sspr(fileOrIndex,x,y,w,h,center=false,flip=false){ const _cp=clipPush(); const s=String(fileOrIndex??'').trim(); const sourceInfo=luaCallerSourceInfo(2); const sourceVars={source:fileOrIndex,x:Number(x)||0,y:Number(y)||0,'w%':Number(w)||0,'h%':Number(h)||0,center:!!center,flip:!!flip}; const sourceArgMap={source:1,x:2,y:3,'w%':4,'h%':5,center:6,flip:7}; const sourceCallNames=['sspr']; const ref=(typeof fileOrIndex==='number'&&Number.isFinite(fileOrIndex))?{folder:fileOrIndex|0,frame:0}:parseSpriteRef(s); if(ref){ const folder=projectRef.spriteFolders[ref.folder], sp=folder&&folder.frames[ref.frame]; if(sp){ const scaleX=percentScale(w), scaleY=percentScale(h); let dx=Number(x)||0, dy=Number(y)||0; const drawW=Math.max(1,sp.w*Math.abs(scaleX)); const drawH=Math.max(1,sp.h*Math.abs(scaleY)); if(center===true){ dx-=((drawW)-sp.w)/2; dy-=((drawH)-sp.h)/2; } const inspect=inspectorPrepareSprite('sspr',fileOrIndex,dx,dy,drawW,drawH,{sourceInfo,flip,sourceVars,sourceArgMap,sourceCallNames}); drawInternalSpriteRuntime(ref,inspect.x,inspect.y,inspect.w/Math.max(1,sp.w),inspect.h/Math.max(1,sp.h),0,inspect.flip); inspectorRecordSprite(inspect); } clipPop(_cp); return; } if(isImageLike(s)){ const a=getImg(s); if(a&&a.loaded){ const sxScale=Math.abs(percentScale(w)), syScale=Math.abs(percentScale(h)); const inspect=inspectorPrepareSprite('sspr',s,Number(x)||0,Number(y)||0,Math.max(1,a.img.width*sxScale),Math.max(1,a.img.height*syScale),{sourceInfo,flip,sourceVars:{...sourceVars,source:s},sourceArgMap,sourceCallNames}); drawImageRuntime(a.img,inspect.x,inspect.y,inspect.w/Math.max(1,a.img.width),inspect.h/Math.max(1,a.img.height),0,inspect.flip); inspectorRecordSprite(inspect); } clipPop(_cp); return; } clipPop(_cp); }
-  function r_spr(fileOrIndex,x,y,angle,flip=false){ const _cp=clipPush(); const s=String(fileOrIndex??'').trim(); const sourceInfo=luaCallerSourceInfo(2); const sourceVars={source:fileOrIndex,x:Number(x)||0,y:Number(y)||0,angle:Number(angle)||0,flip:!!flip}; const sourceArgMap={source:1,x:2,y:3,angle:4,flip:5}; const sourceCallNames=['r_spr']; const ref=(typeof fileOrIndex==='number'&&Number.isFinite(fileOrIndex))?{folder:fileOrIndex|0,frame:0}:parseSpriteRef(s); if(ref){ const folder=projectRef.spriteFolders[ref.folder], sp=folder&&folder.frames[ref.frame]; if(sp){ const inspect=inspectorPrepareSprite('r_spr',fileOrIndex,Number(x)||0,Number(y)||0,sp.w,sp.h,{sourceInfo,flip,angle,sourceVars,sourceArgMap,sourceCallNames}); drawInternalSpriteRuntime(ref,inspect.x,inspect.y,inspect.w/Math.max(1,sp.w),inspect.h/Math.max(1,sp.h),inspect.angle,inspect.flip); inspectorRecordSprite(inspect); } clipPop(_cp); return; } if(isImageLike(s)){ const a=getImg(s); if(a&&a.loaded){ const inspect=inspectorPrepareSprite('r_spr',s,Number(x)||0,Number(y)||0,a.img.width,a.img.height,{sourceInfo,flip,angle,sourceVars:{...sourceVars,source:s},sourceArgMap,sourceCallNames}); drawImageRuntime(a.img,inspect.x,inspect.y,inspect.w/Math.max(1,a.img.width),inspect.h/Math.max(1,a.img.height),inspect.angle,inspect.flip); inspectorRecordSprite(inspect); } clipPop(_cp); return; } clipPop(_cp); }
-  function animate(ref,x,y,speed){ const _cp=clipPush(); const s=String(ref||'').trim(); const sourceInfo=luaCallerSourceInfo(2); const sourceVars={source:ref,x:Number(x)||0,y:Number(y)||0,speed:Number(speed)||0}; const sourceArgMap={source:1,x:2,y:3,speed:4}; const sourceCallNames=['animate']; const m=s.match(/^(\d+)/); const base=m?parseInt(m[1],10):(typeof ref==='number'?ref:NaN); if(!Number.isFinite(base)){ spr(ref,x,y); clipPop(_cp); return; } const folder=projectRef.spriteFolders[base]; if(!folder||!folder.frames||!folder.frames.length){ spr(ref,x,y); clipPop(_cp); return; } const spd=Math.max(0.01,Number(speed)||6); const idx=Math.floor((performance.now()/1000)*spd)%folder.frames.length; const sp=folder.frames[idx]; if(sp){ const inspect=inspectorPrepareSprite('animate',ref,Number(x)||0,Number(y)||0,sp.w,sp.h,{sourceInfo,sourceVars,sourceArgMap,sourceCallNames}); drawInternalSpriteRuntime({folder:base,frame:idx},inspect.x,inspect.y,inspect.w/Math.max(1,sp.w),inspect.h/Math.max(1,sp.h),0,false); inspectorRecordSprite(inspect); } clipPop(_cp); }
+  // Avoid allocating an Inspector record, argument map and source key per
+  // sprite during playback. Keep the same geometry for both paths.
+  function renderSprite(kind,source,x,y,flip,angle=0,w=0,h=0,center=false,speed=0){
+    let ref;
+    if(kind==='animate'){
+      const match=String(source||'').trim().match(/^(\d+)/);
+      const base=match?parseInt(match[1],10):source;
+      const frames=Number.isFinite(base) && projectRef.spriteFolders[base]?.frames;
+      if(!frames?.length) return spr(source,x,y);
+      const frame=Math.floor(performance.now()/1000*Math.max(0.01,Number(speed)||6))%frames.length;
+      ref={folder:base,frame};
+    }else{
+      ref=typeof source==='number' && Number.isFinite(source)?{folder:source|0,frame:0}:parseSpriteRef(source);
+    }
+    let image,sw,sh;
+    if(ref){
+      const sp=projectRef.spriteFolders[ref.folder]?.frames[ref.frame];
+      if(!sp) return;
+      sw=sp.w; sh=sp.h;
+    }else{
+      source=String(source??'').trim();
+      if(!isImageLike(source)) return;
+      const asset=getImg(source);
+      if(!asset?.loaded) return;
+      image=asset.img; sw=image.width; sh=image.height;
+    }
+    let dx=Number(x)||0,dy=Number(y)||0,dw=sw,dh=sh;
+    if(kind==='sspr'){
+      dw=Math.max(1,sw*Math.abs(percentScale(w)));
+      dh=Math.max(1,sh*Math.abs(percentScale(h)));
+      if(ref && center===true){ dx-=(dw-sw)/2; dy-=(dh-sh)/2; }
+    }
+    let info;
+    if(trackDraws()){
+      const sourceVars={source,x:Number(x)||0,y:Number(y)||0};
+      const sourceArgMap={source:1,x:2,y:3};
+      if(kind==='animate'){
+        sourceVars.speed=Number(speed)||0;
+        sourceArgMap.speed=4;
+      }else{
+        sourceVars.flip=!!flip;
+        if(kind==='sspr'){
+          Object.assign(sourceVars,{'w%':Number(w)||0,'h%':Number(h)||0,center:!!center});
+          Object.assign(sourceArgMap,{'w%':4,'h%':5,center:6,flip:7});
+        }else if(kind==='r_spr'){
+          sourceVars.angle=Number(angle)||0;
+          Object.assign(sourceArgMap,{angle:4,flip:5});
+        }else sourceArgMap.flip=4;
+      }
+      info=inspectorPrepareSprite(kind,source,dx,dy,dw,dh,{
+        sourceInfo:luaCallerSourceInfo(2),sourceVars,sourceArgMap,
+        flip:kind==='animate'?undefined:flip,angle:kind==='r_spr'?angle:undefined
+      });
+      dx=info.x; dy=info.y; dw=info.w; dh=info.h;
+      if(kind==='r_spr') angle=info.angle;
+      if(kind!=='animate') flip=info.flip;
+    }
+    const clipped=clipPush();
+    const scaleX=dw/Math.max(1,sw),scaleY=dh/Math.max(1,sh);
+    if(ref) drawInternalSpriteRuntime(ref,dx,dy,scaleX,scaleY,angle,flip);
+    else drawImageRuntime(image,dx,dy,scaleX,scaleY,angle,flip);
+    clipPop(clipped);
+    if(info) inspectorRecordSprite(info);
+  }
+  function spr(source,x,y,flip=false){ renderSprite('spr',source,x,y,flip); }
+  function sspr(source,x,y,w,h,center=false,flip=false){ renderSprite('sspr',source,x,y,flip,0,w,h,center); }
+  function r_spr(source,x,y,angle,flip=false){ renderSprite('r_spr',source,x,y,flip,angle); }
+  function animate(source,x,y,speed){ renderSprite('animate',source,x,y,false,0,0,0,false,speed); }
   function getRuntimeTileCanvas(def,w,h,id,time){
     const source=String(def.source||'').trim();
     let ref=parseSpriteRef(source);
@@ -12846,7 +13066,7 @@ function makeRuntime(){
     return tile;
   }
   function mget(x,y,layer,mapIndex){ x=Math.floor(Number(x)||0);y=Math.floor(Number(y)||0);layer=layer==null?0:layer|0;mapIndex=mapIndex==null?0:mapIndex|0; if(x<0||y<0||x>=projectRef.project.map_w||y>=projectRef.project.map_h) return 0; const mapObj=projectRef.maps[mapIndex]; if(!mapObj) return 0; const lay=mapObj.layers[layer]; if(!lay) return 0; return lay.data[y][x]||0; }
-  function mset(x,y,tile,layer,mapIndex){ x|=0;y|=0;tile|=0;layer=layer==null?0:layer|0;mapIndex=mapIndex==null?0:mapIndex|0; if(x<0||y<0||x>=projectRef.project.map_w||y>=projectRef.project.map_h) return; const mapObj=projectRef.maps[mapIndex]; if(!mapObj) return; const lay=mapObj.layers[layer]; if(!lay) return; lay.data[y][x]=tile; }
+  function mset(x,y,tile,layer,mapIndex){ x|=0;y|=0;tile|=0;layer=layer==null?0:layer|0;mapIndex=mapIndex==null?0:mapIndex|0; if(x<0||y<0||x>=projectRef.project.map_w||y>=projectRef.project.map_h) return; const mapObj=projectRef.maps[mapIndex]; if(!mapObj) return; const lay=mapObj.layers[layer]; if(!lay || lay.data[y][x]===tile) return; lay.data[y][x]=tile; mapRenderer.invalidate(mapIndex,layer,x,y); }
   function fget(tile,flag){ tile|=0;flag|=0; const def=projectRef.tileDefs[tile]; if(!def||!def.flags) return false; return !!def.flags[flag]; }
   function tileAt(x,y,layer,mapIndex){ return mget(Math.floor((Number(x)||0)/projectRef.project.tile_w),Math.floor((Number(y)||0)/projectRef.project.tile_h),layer,mapIndex); }
   function solid(x,y,layer,mapIndex){
@@ -12862,43 +13082,22 @@ function makeRuntime(){
     return false;
   }
   const wall = solid;
-  function pmap(mapIndex,mx,my,sx0,sy0,mw,mh,startLayer,endLayer){
-    mapIndex=mapIndex==null?0:mapIndex|0;
-    const mapObj=projectRef.maps[mapIndex];
-    if(!mapObj) return;
-    const totalLayers=mapObj.layers.length;
-    mx=mx==null?0:mx|0; my=my==null?0:my|0; sx0=Number(sx0)||0; sy0=Number(sy0)||0; mw=mw==null?projectRef.project.map_w:mw|0; mh=mh==null?projectRef.project.map_h:mh|0; startLayer=startLayer==null?0:startLayer|0; endLayer=endLayer==null?Math.max(0,totalLayers-1):endLayer|0;
-    const [left,right]=visibleTileRange(sx(sx0),viewZoom*projectRef.project.tile_w,GAME_W,mw);
-    const [top,bottom]=visibleTileRange(sy(sy0),viewZoom*projectRef.project.tile_h,GAME_H,mh);
-    const animTime=performance.now(), tiles=new Map();
-    for(let li=Math.max(0,startLayer);li<=Math.min(totalLayers-1,endLayer);li++){
-      const layer=mapObj.layers[li];
-      if(!layer||layer.visible===false) continue;
-      for(let yy=top;yy<bottom;yy++) for(let xx=left;xx<right;xx++){
-        const gx=mx+xx,gy=my+yy,tid=layer.data[gy]?.[gx];
-        if(!tid) continue;
-        let tile=tiles.get(tid);
-        const tw=projectRef.project.tile_w, th=projectRef.project.tile_h;
-        if(!tile){
-          const def=projectRef.tileDefs[tid];
-          if(!def) continue;
-          tile=getRuntimeTileCanvas(def,tw,th,tid,animTime);
-          tiles.set(tid,tile);
-        }
-        const wx=sx0+xx*tw,wy=sy0+yy*th,x=sx(wx),y=sy(wy);
-        ctx.drawImage(tile,x,y,Math.max(1,sx(wx+tw)-x),Math.max(1,sy(wy+th)-y));
+  const mapRenderer=createMapRenderer();
+  function pmap(mi,mx,my,ox,oy,mw,mh,sl,el){
+    const {tile_w:tw,tile_h:th,map_w:cols,map_h:rows}=projectRef.project;
+    const time=performance.now(), tiles=new Map();
+    function paint(target,id,def,x,y,w,h){
+      let tile=tiles.get(id);
+      if(!tile){
+        tile=getRuntimeTileCanvas(def,tw,th,id,time);
+        tiles.set(id,tile);
       }
+      target.drawImage(tile,x,y,w,h);
     }
+    mapRenderer.draw(projectRef,ctx,mi|0,mx|0,my|0,Number(ox)||0,Number(oy)||0,
+      mw==null?cols:mw|0,mh==null?rows:mh|0,sl,el,sx,sy,viewZoom,palIndexRemap.size||palColorRemap.size,paint);
   }
-  function map(mapIndex,sx0,sy0,layer){
-    mapIndex=mapIndex==null?0:mapIndex|0;
-    const mapObj=projectRef.maps[mapIndex];
-    if(!mapObj) return;
-    const totalLayers=mapObj.layers.length;
-    const startLayer=layer==null?0:layer|0;
-    const endLayer=layer==null?Math.max(0,totalLayers-1):startLayer;
-    pmap(mapIndex,0,0,sx0,sy0,projectRef.project.map_w,projectRef.project.map_h,startLayer,endLayer);
-  }
+  function map(mi,ox,oy,layer){pmap(mi,0,0,ox,oy,null,null,layer,layer);}
   function sfxPlay(index, loop=false){ previewSound(index|0, loop); }
   function musicPlay(src, action='play', loop=true){
     const normalizedAction=String(action??'play').trim().toLowerCase();
@@ -12948,7 +13147,7 @@ function makeRuntime(){
     return info;
   }
   function luaCallerSourceInfo(level=2){
-    if(!needsSource && inspectorCaptureMode!=='static' && !inspectorEnabled) return null;
+    if(!trackDraws()) return null;
     if(!L || !lua || !to_luastring || !to_jsstring) return null;
     lua.lua_getglobal(L,to_luastring('debug'));
     if(!lua.lua_istable(L,-1)){ lua.lua_pop(L,1); return null; }
@@ -13451,7 +13650,7 @@ function makeRuntime(){
     input.mouse.pressed=input.mouse.released=0;
     scheduleTick();
   }
-  resizeDisplay(); return {setLua,loadEditor,rerun,reset,startRuntime,setActive,setPaused,isPaused(){ return !!runtimePaused; },resizeDisplay,hasActiveDialog(){ return !!dialogState.active; },renderInspectorOverlay,toggleInspector(){ return setInspectorEnabled(!inspectorEnabled); },setInspectorEnabled,isInspectorEnabled(){ return !!inspectorEnabled; },setProfilerPanelOpen,getRuntimeCpuMetric,hasLayoutEdits(){ return !!layoutDirty; },getLayoutOverrideCount:layoutOverrideCount,flushLayoutToProject,markLayoutSaved,resetLayoutEdits,getRuntimeVariables,setRuntimeVariable,getInspectorVariables,setInspectorVariable,goToInspectorSelection,getInspectorPointerInfo,handleInspectorKey,stopInspectorKeyNudge,syncProject(p){ mapSyncPending=false; projectRef=JSON.parse(JSON.stringify(p)); spriteCache.clear(); tileCache.clear(); runtimeSpriteCache.clear(); ensureProjectData(); resetRuntimeDefaults(); loadRuntimeLayoutOverrides(); leftJoy.reset(); rightJoy.reset(); input.btnFace.fill(0); input.btnDpad.fill(0); input.btn.fill(0); input.btnPrev.fill(0); input.btnp.fill(0); input.btnGamepad.fill(0); input.touchJoy.forEach(joy=>{ joy.x=0; joy.y=0; joy.down=false; }); input.gamepadJoy.forEach(joy=>{ joy.x=0; joy.y=0; joy.down=false; }); input.mouse.x=0; input.mouse.y=0; input.mouse.buttons=0; input.mouse.pressed=0; input.mouse.released=0; input.mouse.down=false; input.mouse.pointers.clear(); dialogState.active=null; dialogState.results.clear(); keyDown.clear(); keyPressed.clear(); recomputeVirtualInput(); applyInputModeUI(); }}; }
+  resizeDisplay(); return {setLua,loadEditor,rerun,reset,startRuntime,setActive,setPaused,isPaused(){ return !!runtimePaused; },resizeDisplay,hasActiveDialog(){ return !!dialogState.active; },renderInspectorOverlay,toggleInspector(){ return setInspectorEnabled(!inspectorEnabled); },setInspectorEnabled,isInspectorEnabled(){ return !!inspectorEnabled; },setProfilerPanelOpen,getRuntimeCpuMetric,hasLayoutEdits(){ return !!layoutDirty; },getLayoutOverrideCount:layoutOverrideCount,flushLayoutToProject,markLayoutSaved,resetLayoutEdits,getRuntimeVariables,setRuntimeVariable,getInspectorVariables,setInspectorVariable,goToInspectorSelection,getInspectorPointerInfo,handleInspectorKey,stopInspectorKeyNudge,syncProject(p){ mapSyncPending=false; projectRef=JSON.parse(JSON.stringify(p)); spriteCache.clear(); tileCache.clear(); mapRenderer.clear(); runtimeSpriteCache.clear(); ensureProjectData(); resetRuntimeDefaults(); loadRuntimeLayoutOverrides(); leftJoy.reset(); rightJoy.reset(); input.btnFace.fill(0); input.btnDpad.fill(0); input.btn.fill(0); input.btnPrev.fill(0); input.btnp.fill(0); input.btnGamepad.fill(0); input.touchJoy.forEach(joy=>{ joy.x=0; joy.y=0; joy.down=false; }); input.gamepadJoy.forEach(joy=>{ joy.x=0; joy.y=0; joy.down=false; }); input.mouse.x=0; input.mouse.y=0; input.mouse.buttons=0; input.mouse.pressed=0; input.mouse.released=0; input.mouse.down=false; input.mouse.pointers.clear(); dialogState.active=null; dialogState.results.clear(); keyDown.clear(); keyPressed.clear(); recomputeVirtualInput(); applyInputModeUI(); }}; }
 function wireUI(){
   const toolbarBase=$("toolbarBase"), toolbarSub=$("toolbarSub");
   const toolbarGroups={graphics:[["sprites","Sprites"],["map","Map"]],sound:[["sounds","SFX"],["music","Music"]]};
