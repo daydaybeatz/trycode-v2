@@ -93,7 +93,7 @@ with sync_playwright() as pw:
       change('function _draw() cls(0) pal(3,4) spr("0a",0,0) pal() spr("0a",30,0) end');
       t.setView('runtime');$('runtimeStartPlayBtn').click();
       await wait(300);
-      const pixel=x=>Array.from($('screen').getContext('2d').getImageData(x,2,1,1).data).join();
+      const pixel=(x,y=2)=>Array.from($('screen').getContext('2d').getImageData(x,y,1,1).data).join();
       check(pixel(2)==='171,82,54,255' && pixel(32)==='0,135,81,255','preview palette');
       check(r.cached()===2,'sprite cache reuse');
       $('runtimeVarsBtn').click();check(!r.profiling(),'profiling default');
@@ -111,11 +111,46 @@ with sync_playwright() as pw:
       check(pixel(82)==='171,82,54,255','defer rebuild');
       t.setView('runtime');$('runtimeStartPlayBtn').click();await wait(150);
       check(pixel(82)==='0,135,81,255','resume latest code');
+
+      // Draw the same cropped map area before/after mset, with and without a
+      // palette remap. Adjacent tiles outside the crop must remain hidden.
+      t.setView('code');
+      p.runtimeLayout.overrides={};
+      Object.assign(p.project,{tile_w:8,tile_h:8,map_w:24,map_h:16});
+      p.maps[0].layers=[{visible:true,name:'Ground',data:Array.from({length:16},()=>Array(24).fill(1))}];
+      p.tileDefs[1]={source:'0a',bgEnabled:false,flags:{}};
+      p.tileDefs[2]={source:'',bg:'#ff004d',flags:{}};
+      window.mapTestCode=`function _draw()
+        cls(0)
+        mset(3,2,1)
+        pmap(0,3,2,0,0,9,8,0,0)
+        mset(3,2,2)
+        pmap(0,3,2,80,0,9,8,0,0)
+        pal(3,4)
+        pmap(0,3,2,160,0,9,8,0,0)
+        pal()
+        pmap(0,3,2,240,0,9,8,0,0)
+        pal(3,4) spr("0a",0,80) pal() spr("0a",30,80)
+        circ(60,90,8,3)
+        pal(3,4) circ(80,90,8,3) pal()
+        clip(100,70,20,40) circ(100,90,8,3) clip()
+        circfill(130,90,8,3)
+      end`;
+      r.syncProject(p);
+      change(window.mapTestCode);
+      t.setView('runtime');$('runtimeStartPlayBtn').click();await wait(250);
+      check(!s.lastRunError,s.lastRunError);
+      check(pixel(2)==='0,135,81,255' && pixel(82)==='255,0,77,255','map invalidation');
+      check(pixel(70)===pixel(2) && pixel(74)==='0,0,0,255','partial map crop');
+      check(pixel(170)==='171,82,54,255' && pixel(250)===pixel(2),'map palette reset');
+      check(pixel(60,82)===pixel(2) && pixel(80,82)===pixel(170),'circle palette');
+      check(pixel(92,90)===pixel(74) && pixel(108,90)===pixel(2),'circle clipping');
+      check(pixel(122,90)===pixel(2) && pixel(138,90)===pixel(2),'inclusive fill span');
     }""")
     # Launch an actual exported document in an isolated page.
     exported = page.evaluate("""async () => {
       const t=testApp;
-      const lua='function _draw() cls(0) map(0) pal(3,4) spr("0a",0,0) pal() spr("0a",30,0) end';
+      const lua=window.mapTestCode;
       const js=t.buildExportRuntimeSource(JSON.stringify(t.state.appProject),JSON.stringify(lua));
       const lib=await (await fetch(document.querySelector('script[src*="fengari-web"]').src)).text();
       return t.buildExportHTMLDocument(lib,js);
@@ -128,8 +163,14 @@ with sync_playwright() as pw:
     game.locator("#startBtn").click()
     game.wait_for_function("""() => {
       const ctx=document.getElementById('c').getContext('2d');
-      const pixel=x=>Array.from(ctx.getImageData(x,2,1,1).data).join();
-      return pixel(2)==='171,82,54,255' && pixel(32)==='0,135,81,255';
+      const pixel=(x,y=2)=>Array.from(ctx.getImageData(x,y,1,1).data).join();
+      return pixel(2,82)==='171,82,54,255' && pixel(32,82)==='0,135,81,255' &&
+        pixel(2)==='0,135,81,255' && pixel(82)==='255,0,77,255' &&
+        pixel(70)===pixel(2) && pixel(74)==='0,0,0,255' &&
+        pixel(170)==='171,82,54,255' && pixel(250)===pixel(2) &&
+        pixel(60,82)===pixel(2) && pixel(80,82)===pixel(170) &&
+        pixel(92,90)===pixel(74) && pixel(108,90)===pixel(2) &&
+        pixel(122,90)===pixel(2) && pixel(138,90)===pixel(2);
     }""",timeout=6000)
     assert not game.locator("#err").text_content()
     assert not errors, errors
