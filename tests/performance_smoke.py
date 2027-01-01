@@ -15,7 +15,7 @@ source = source.replace("return {setLua,loadEditor,rerun,", """return {
   inspectKeys:()=>inspectorObjects.map(o=>o.key),setLua,loadEditor,rerun,""")
 source = source.replace("bootRuntimeIntoEditor();\nstartAutoBackupTimer();", """
 bootRuntimeIntoEditor();
-window.testApp={createFrameGate,getExampleProjects,flushMapSync,state,runtime,setView,markProjectClean,saveAutoBackupSnapshot,loadAutoBackup,
+window.testApp={audio:()=>audioCtx,previewSound,createAudioIdle,createLabelRenderer,createDrawPolicy,createFrameGate,getExampleProjects,flushMapSync,state,runtime,setView,markProjectClean,saveAutoBackupSnapshot,loadAutoBackup,
   beginMapStroke,finishMapStroke,paintMapPoint,paintMapRect,mapHistory,scheduleProjectSync,
   drawMapEditor,visibleAnimations,highlightLuaLine,buildExportHTMLDocument,buildExportRuntimeSource,
   getProjectLua,mapResolvedLuaLine};
@@ -48,6 +48,40 @@ with sync_playwright() as pw:
       const check=(ok,msg)=>{if(!ok) throw Error(msg)};
       const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
       const change=code=>{ed.value=code; ed.dispatchEvent(new Event('input',{bubbles:true}))};
+      check(!t.audio(),'silent editor allocated audio');
+      const policy=t.createDrawPolicy();
+      let renders=0;
+      for(let i=0;i<600;i++){
+        policy.begin();
+        if(policy.draw(i*1000/60,true,false)) renders++;
+      }
+      check(renders===300,'half-rate drawing');
+      policy.invalidate();
+      policy.mark(1);check(policy.draw(0,true,false),'first revision');
+      policy.mark(2);check(!policy.draw(16,true,false),'defer revision');
+      check(policy.draw(34,true,false),'pending revision');
+      check(!policy.draw(90,true,false),'unchanged revision');
+      check(policy.draw(91,true,true),'input redraw');
+      const idle=t.createAudioIdle(25);
+      const audio={state:'running',async suspend(){this.state='suspended'},async resume(){this.state='running'}};
+      const node=()=>Object.assign(new EventTarget(),{start(){}});
+      const first=node(), second=node();
+      idle.start(audio,first,0);idle.start(audio,second,0);
+      first.dispatchEvent(new Event('ended'));await wait(50);
+      check(audio.state==='running','overlapping audio');
+      second.dispatchEvent(new Event('ended'));await wait(50);
+      check(audio.state==='suspended','idle suspend');
+      idle.start(audio,node(),0);
+      check(audio.state==='running','idle wake');
+      const label=t.createLabelRenderer();
+      const canvas=document.createElement('canvas'),g=canvas.getContext('2d');
+      await document.fonts.ready;
+      for(let i=0;i<4;i++){
+        check(label(g,'Status',12,8,'Arial',16,'#00ff00',null,1)===(i>=2),'label admission');
+      }
+      check(!label(g,'Status',12,8,'Arial',16,'#ff0000',null,1),'label color');
+      check(!label(g,'Status',12,8,'Arial',18,'#00ff00',null,1),'label size');
+      check(g.getImageData(0,0,120,40).data.some(v=>v),'label visible');
       for(const code of ['a=1\n-- abc\nprint(3)','a=1\nb=2\n-- abc\nprint(3)','-- z\nprint(3)','', 'a=5']){
         change(code);
         const lines=code.split('\n');
@@ -150,11 +184,20 @@ with sync_playwright() as pw:
         pal(3,4) circ(80,90,8,3) pal()
         clip(100,70,20,40) circ(100,90,8,3) clip()
         circfill(130,90,8,3)
+        clip(200,100,36,30)
+        spr_batch("0a",{200,100,230,100,240,100})
+        clip()
+        pal(3,4) spr_batch(0,{260,100,290,100},1,true) pal()
+        print("Label",14,320,100,7)
+        print("Label",14,320,120,7)
+        print("Label",14,320,140,7)
       end`;
       r.syncProject(p);
       change(window.mapTestCode);
       t.setView('runtime');$('runtimeStartPlayBtn').click();await wait(250);
       check(!s.lastRunError,s.lastRunError);
+      check(pixel(202,102)===pixel(2) && pixel(232,102)===pixel(2) && pixel(237,102)===pixel(74),'batch clip');
+      check(pixel(262,102)===pixel(170) && pixel(292,102)===pixel(74),'batch flip/count/palette');
       check(pixel(2)==='0,135,81,255' && pixel(82)==='255,0,77,255','map invalidation');
       check(pixel(70)===pixel(2) && pixel(74)==='0,0,0,255','partial map crop');
       check(pixel(170)==='171,82,54,255' && pixel(250)===pixel(2),'map palette reset');
@@ -180,6 +223,8 @@ with sync_playwright() as pw:
       const ctx=document.getElementById('c').getContext('2d');
       const pixel=(x,y=2)=>Array.from(ctx.getImageData(x,y,1,1).data).join();
       return pixel(2,82)==='171,82,54,255' && pixel(32,82)==='0,135,81,255' &&
+        pixel(202,102)===pixel(2) && pixel(232,102)===pixel(2) && pixel(237,102)===pixel(74) &&
+        pixel(262,102)===pixel(170) && pixel(292,102)===pixel(74) &&
         pixel(2)==='0,135,81,255' && pixel(82)==='255,0,77,255' &&
         pixel(70)===pixel(2) && pixel(74)==='0,0,0,255' &&
         pixel(170)==='171,82,54,255' && pixel(250)===pixel(2) &&
@@ -189,7 +234,68 @@ with sync_playwright() as pw:
     }""",timeout=6000)
     assert not game.locator("#err").text_content()
     assert not errors, errors
+    game.wait_for_function("window.__trycodeSharedAudioContext.state==='suspended'",timeout=7000)
     game.close()
+    # Drive real exported callbacks with deterministic time and count text paints.
+    pacing_html = page.evaluate("""async () => {
+      const t=testApp;
+      const p={...t.state.appProject,settings:{...t.state.appProject.settings,drawRate:30}};
+      const code=`local u,d=0,0
+        function _update()
+          u=u+1
+          if u>60 then draw_if_changed(1) end
+          if u==121 then save_data("paced",{updates=u,draws=d}) end
+        end
+        function _draw()
+          d=d+1
+          cls(0)
+          print("Static label",15,10,30,7)
+        end`;
+      const lib=await (await fetch(document.querySelector('script[src*="fengari-web"]').src)).text();
+      return t.buildExportHTMLDocument(lib,t.buildExportRuntimeSource(JSON.stringify(p),JSON.stringify(code)));
+    }""")
+    simulation = browser.new_page()
+    simulation.on("pageerror", lambda exc: errors.append(str(exc)))
+    simulation.route("http://localhost/pace",lambda route:route.fulfill(body=pacing_html,content_type="text/html"))
+    simulation.route("https://fonts.googleapis.com/**",lambda route:route.fulfill(body="",content_type="text/css"))
+    simulation.add_init_script("""{
+      const raf=window.requestAnimationFrame.bind(window);
+      window.requestAnimationFrame=fn=>fn.name==='tick'?(window.step=fn):raf(fn);
+      const proto=CanvasRenderingContext2D.prototype, original=proto.fillText;
+      window.paints=0;
+      proto.fillText=function(...args){if(args[0]==='Static label')window.paints++;return original.apply(this,args)};
+    }""")
+    simulation.goto('http://localhost/pace')
+    simulation.locator('#startBtn').click()
+    simulation.wait_for_function("!!window.step", timeout=6000)
+    counts=simulation.evaluate("""()=>{
+      const start=performance.now()+100;
+      for(let i=0;i<120;i++)window.step(start+i*1000/60);
+      const key=Object.keys(localStorage).find(k=>k.endsWith(':paced'));
+      return [JSON.parse(localStorage[key].slice(9)),window.paints];
+    }""")
+    assert counts==[{'updates':121,'draws':32},3],counts
+    simulation.close()
+
+    page.bring_to_front()
+    page.evaluate("""()=>{
+      const t=testApp, select=document.getElementById('drawRateSelect');
+      select.value='30';select.dispatchEvent(new Event('change'));
+      t.runtime.rerun(`local steps,frames=0,0
+        function _update()
+          steps=steps+1
+          if steps==60 then save_data('pace',{steps=steps,frames=frames}) end
+        end
+        function _draw() frames=frames+1 cls(1) end`);
+    }""")
+    page.wait_for_function("Object.keys(localStorage).some(k=>k.endsWith(':pace'))",timeout=6000)
+    assert page.evaluate("testApp.state.appProject.settings.drawRate===30")
+    page.evaluate("testApp.previewSound(0)")
+    page.wait_for_function("testApp.audio().state==='running'")
+    page.wait_for_function("testApp.audio().state==='suspended'",timeout=7000)
+    page.evaluate("testApp.previewSound(0)")
+    page.wait_for_function("testApp.audio().state==='running'")
+
     page.evaluate("""()=>{let t=testApp;t.getExampleProjects().find(e=>e.id==='delver').loader()}""")
     page.wait_for_timeout(650)
     page.evaluate("""()=>{let t=testApp;t.setView('runtime');document.getElementById('runtimeStartPlayBtn').click()}""")
@@ -270,4 +376,4 @@ assert(book.s1==high and book.s2==0 and book.g1:find("Ogre") and book.g2:find("E
     assert game.evaluate("Object.values(localStorage).some(v=>v.includes('Escaped') && v.includes('Ogre'))")
     assert not errors, errors
     browser.close()
-    print("Editor, recovery, map history, playback, Inspector, frame pacing, Delver round trip, saves and HTML export passed.")
+    print("Editor, recovery, map history, playback, Inspector, cached labels, sprite batches, idle audio, frame pacing, Delver round trip, saves and HTML export passed.")
