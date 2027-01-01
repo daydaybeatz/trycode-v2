@@ -11,11 +11,11 @@ from playwright.sync_api import sync_playwright
 source = (Path(__file__).resolve().parents[1] / "index.html").read_text(encoding="utf-8")
 # Expose internals only in the in-memory test copy.
 source = source.replace("return {setLua,loadEditor,rerun,", """return {
-  cached:()=>runtimeSpriteCache.size,profiling:()=>profilerEnabled,
+  cell:(x,y)=>mget(x,y,0,0),sleeping:()=>waitingForPress&&!tickQueued,cached:()=>runtimeSpriteCache.size,profiling:()=>profilerEnabled,
   inspectKeys:()=>inspectorObjects.map(o=>o.key),setLua,loadEditor,rerun,""")
 source = source.replace("bootRuntimeIntoEditor();\nstartAutoBackupTimer();", """
 bootRuntimeIntoEditor();
-window.testApp={state,runtime,setView,markProjectClean,saveAutoBackupSnapshot,loadAutoBackup,
+window.testApp={createFrameGate,getExampleProjects,flushMapSync,state,runtime,setView,markProjectClean,saveAutoBackupSnapshot,loadAutoBackup,
   beginMapStroke,finishMapStroke,paintMapPoint,paintMapRect,mapHistory,scheduleProjectSync,
   drawMapEditor,visibleAnimations,highlightLuaLine,buildExportHTMLDocument,buildExportRuntimeSource,
   getProjectLua,mapResolvedLuaLine};
@@ -96,6 +96,21 @@ with sync_playwright() as pw:
       const pixel=(x,y=2)=>Array.from($('screen').getContext('2d').getImageData(x,y,1,1).data).join();
       check(pixel(2)==='171,82,54,255' && pixel(32)==='0,135,81,255','preview palette');
       check(r.cached()===2,'sprite cache reuse');
+      for(const hz of [30,60,90,120,144]){
+        const due=t.createFrameGate();
+        let calls=0;
+        for(let i=0;i<hz*10;i++) if(due(i*1000/hz)) calls++;
+        check(calls===10*Math.min(hz,60),'pacing '+hz+' Hz: '+calls);
+      }
+      t.beginMapStroke();t.paintMapPoint(1,1,7);t.finishMapStroke();
+      t.scheduleProjectSync();t.flushMapSync();
+      check(r.cell(1,1)===7 && r.cached()===2,'incremental tile patch');
+      p.spriteFolders[0].frames[0].pixels[2][2]=8;
+      r.patchAsset('sprite');
+      await wait(120);check(pixel(32)==='255,0,77,255','sprite patch');
+      p.spriteFolders[0].frames[0].pixels[2][2]=3;
+      r.patchAsset('sprite');
+      await wait(120);check(pixel(32)==='0,135,81,255','sprite restore');
       $('runtimeVarsBtn').click();check(!r.profiling(),'profiling default');
       $('runtimeProfileBtn').click();check(r.profiling(),'profile start');
       await wait(100);$('runtimeProfileBtn').click();check(!r.profiling(),'profile stop');
@@ -174,5 +189,85 @@ with sync_playwright() as pw:
     }""",timeout=6000)
     assert not game.locator("#err").text_content()
     assert not errors, errors
+    game.close()
+    page.evaluate("""()=>{let t=testApp;t.getExampleProjects().find(e=>e.id==='delver').loader()}""")
+    page.wait_for_timeout(650)
+    page.evaluate("""()=>{let t=testApp;t.setView('runtime');document.getElementById('runtimeStartPlayBtn').click()}""")
+    page.wait_for_function("testApp.runtime.sleeping()")
+    title = page.evaluate("document.querySelector('#screen').toDataURL()")
+    page.keyboard.press("z")
+    page.wait_for_function("testApp.runtime.sleeping()")
+    assert title != page.evaluate("document.querySelector('#screen').toDataURL()")
+    trip = r"""
+-- Deterministic playthrough using real movement, stairs, damage and scoring.
+_init()
+math.randomseed(7033)
+role=2
+begin()
+local function route(goal)
+  local queue,prev={p.k},{[p.k]=true}
+  for _,k in ipairs(queue) do
+    if k==goal then break end
+    for d=1,4 do
+      local q=shift(k,d,1)
+      if f.open[q] and not prev[q] then
+        prev[q]=k
+        table.insert(queue,q)
+      end
+    end
+  end
+  assert(prev[goal],"unreachable stairs")
+  local k=goal
+  while prev[k]~=p.k do k=prev[k] end
+  for d=1,4 do if shift(p.k,d,1)==k then return d end end
+end
+local reached={}
+for step=1,900 do
+  if mode~="play" then break end
+  reached[(returning and "u" or "d")..depth]=true
+  local d=route(returning and 17 or 153)
+  for i=1,4 do if enemy(shift(p.k,i,1)) then d=i break end end
+  while p.dir~=d do act(3) end
+  if p.hp<12 and p.pots>0 then act(8)
+  elseif p.hp<13 and p.mp>=4 then spell=3 act(6)
+  elseif target(6) and target(6).hp>p.atk and p.mp>=2 then spell=1 act(6)
+  else act(2) end
+end
+assert(mode=="won",mode.." floor "..depth.." score "..p.score)
+for i=1,10 do assert(reached["d"..i] and reached["u"..i]) end
+local high=p.score
+begin()
+p.hp=1
+f.mobs={}
+spawn(shift(p.k,p.dir,1),3)
+respond()
+assert(mode=="dead")
+_init()
+assert(book.s1==high and book.s2==0 and book.g1:find("Ogre") and book.g2:find("Escaped"),"score reload")
+"""
+    page.evaluate(r"""trip=>{
+      const t=testApp;
+      window.mapTestCode=t.getProjectLua()+"\n"+trip;
+      t.runtime.rerun(mapTestCode);
+    }""", trip)
+    assert not page.evaluate("testApp.state.lastRunError"), page.evaluate("testApp.state.lastRunError")
+    assert page.evaluate("Object.values(localStorage).some(v=>v.includes('Escaped') && v.includes('Ogre'))")
+    exported = page.evaluate("""async () => {
+      const t=testApp;
+      const lua=window.mapTestCode;
+      const js=t.buildExportRuntimeSource(JSON.stringify(t.state.appProject),JSON.stringify(lua));
+      const lib=await (await fetch(document.querySelector('script[src*="fengari-web"]').src)).text();
+      return t.buildExportHTMLDocument(lib,js);
+    }""")
+    game = browser.new_page()
+    game.on("pageerror", lambda exc: errors.append(str(exc)))
+    game.route("http://localhost/game", lambda route: route.fulfill(body=exported, content_type="text/html"))
+    game.route("https://fonts.googleapis.com/**", lambda route: route.fulfill(body="", content_type="text/css"))
+    game.goto("http://localhost/game")
+    game.locator("#startBtn").click()
+    game.wait_for_timeout(400)
+    assert not game.locator("#err").text_content(), game.locator("#err").text_content()
+    assert game.evaluate("Object.values(localStorage).some(v=>v.includes('Escaped') && v.includes('Ogre'))")
+    assert not errors, errors
     browser.close()
-    print("Editor, recovery, map history, playback, Inspector and HTML export passed.")
+    print("Editor, recovery, map history, playback, Inspector, frame pacing, Delver round trip, saves and HTML export passed.")
